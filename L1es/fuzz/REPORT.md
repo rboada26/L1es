@@ -8,11 +8,12 @@
 
 | | |
 |---|---|
-| Harnesses | 2 (`smoke`, `transparency`) |
-| Total executions | 13.3 M (8.15 M `transparency` + 5.16 M `smoke`) |
+| Harnesses | 3 (`smoke`, `transparency`, `lru`) |
+| Total executions | 23.2 M (8.15 M `transparency` + 10.0 M `lru` + 5.16 M `smoke`) |
 | Crashes saved | 66, all from one root cause (F1) |
 | Hangs | 0 |
 | Transparency violations | **0**: every execution that did not hit F1 satisfied the transparency property |
+| LRU violations | **0**: every hit/miss outcome and every eviction matched the reference LRU model |
 
 **F1:** `Cache::preload` and `Memory::load` panic with an arithmetic overflow when a preload runs past address `u64::MAX` (debug builds). Severity: low. This is a robustness bug, not a transparency violation.
 
@@ -24,7 +25,7 @@
 | Toolchain | rustc 1.87.0, debug profile (overflow checks and debug assertions on) |
 | Instrumentation | afl.rs LLVM sanitizer coverage, persistent mode |
 | Machine | Ubuntu, Linux 6.8, 20 cores |
-| Campaign | 5 min wall-clock; 4 instances on `transparency`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
+| Campaigns | 5 min wall-clock each: 4 instances on `transparency`, 4 on `lru`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
 | System config | `kernel.core_pattern=core` (needed; see §6) |
 
 ### Harnesses
@@ -41,6 +42,21 @@
 
 The input format is documented at the top of `fuzz_targets/transparency.rs`.
 
+**`lru`**: checks the proposal's *LRU correctness* property: the cache always evicts the least recently used line.
+
+- **Configuration space:** LRU caches only. Direct-mapped, set-associative and fully associative; 1–8 sets, 1–8 ways (including non-powers of two), 1–64-byte lines.
+- **Operations:** read, write, access, flush, peek and 1-byte preload. Preloads are kept to 1 byte so that F1 cannot mask LRU behaviour.
+- **Oracle:** for each set, a reference list of tags ordered from least to most recently used.
+  - A hit moves the tag to the most-recent end.
+  - A miss appends the tag, first evicting the least recent tag if the set is full.
+  - A flush removes the tag.
+  - Peek and preload change nothing; they must not disturb replacement state.
+- **Address mapping:** set index and tag are computed arithmetically (`line = addr / line_size`, `set = line % sets`, `tag = line / sets`), independently of the cache's own bit-slicing.
+- **Checks:**
+  1. Each read, write and access hits exactly when the model says the line is resident.
+  2. After every operation, the affected set holds exactly the model's lines, so each eviction chose the LRU line.
+  3. At the end, every set matches the model.
+
 ## 3. Campaign results
 
 | Harness | Instance | Execs | Execs/s | Corpus | Stability | Edges | Crashes | Hangs |
@@ -49,12 +65,16 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
 | transparency | s1 | 1,980,942 | 6,596 | 441 | 94.15% | 838 / 3098 | 17 | 0 |
 | transparency | s2 | 2,953,370 | 9,836 | 429 | 94.15% | 838 / 3098 | 20 | 0 |
 | transparency | s3 | 1,223,102 | 4,059 | 429 | 94.15% | 838 / 3098 | 7 | 0 |
+| lru | main | 2,727,171 | 9,055 | 362 | 94.05% | 824 / 3528 | 0 | 0 |
+| lru | s1 | 2,213,542 | 7,371 | 355 | 94.42% | 824 / 3528 | 0 | 0 |
+| lru | s2 | 2,600,762 | 8,659 | 356 | 94.54% | 824 / 3528 | 0 | 0 |
+| lru | s3 | 2,464,914 | 8,207 | 300 | 94.42% | 824 / 3528 | 0 | 0 |
 | smoke | main | 3,072,772 | 10,229 | 124 | 91.82% | 379 / 2582 | 0 | 0 |
 | smoke | s1 | 2,082,584 | 6,937 | 131 | 91.82% | 379 / 2582 | 0 | 0 |
 
 The edge totals count every instrumented edge in the binary, including the attack modules and std code that these harnesses never call. The coverage percentage therefore understates coverage of the cache and memory code.
 
-**Triage:** all 66 crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`.
+**Triage:** all 66 `transparency` crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`. The `lru` and `smoke` campaigns saved no crashes.
 
 ## 4. Findings
 
@@ -122,6 +142,17 @@ A clean run only means something if the harness can detect violations. Three rea
 
 *Caveat:* these runs used a build in which F1 had been worked around and `Memory` used a deterministic map. That kept F1 from masking the mutants. Neither change affects what the harness checks.
 
+**`lru` harness.** Four bugs were planted in `src/set.rs`, one at a time, in a throwaway copy of the crate. The real source was never modified. Each was fuzzed from the seed corpus for up to 120 s.
+
+| Mutant | Detected | Time to first crash | Failing check |
+|---|---|---|---|
+| L1: evicts the *most* recently used line (`<` changed to `>`) | yes | < 1 s | wrong line evicted |
+| L2: a hit does not refresh recency | yes | < 1 s | wrong line evicted |
+| L3: victim selection skips the "use an empty line first" step | no (equivalent) | none in 120 s | none |
+| L4: always evicts the last way | yes | < 1 s | wrong line evicted |
+
+L3 is an *equivalent mutant*: no test could tell it apart from the original. Empty lines always have `last_access == 0` (`CacheLine::new` and `invalidate` both set it), while filled lines have timestamps of at least 1, because the global timestamp is incremented before every fill. The LRU search therefore already picks an empty line first, and removing the explicit step changes no behaviour.
+
 ## 6. Other observations (not bugs)
 
 1. **Nondeterminism lowers stability (91.8–94.2%).**
@@ -135,11 +166,12 @@ A clean run only means something if the harness can detect violations. Three rea
 
 ## 7. Limitations
 
-- **Fuzzing gives evidence, not proof.** 8.15 M executions found no transparency violation, but that doesn't rule one out. Kani or Prusti could give bounded or full guarantees for the same property.
+- **Fuzzing gives evidence, not proof.** 8.15 M (transparency) and 10.0 M (LRU) executions found no violation, but that doesn't rule one out. Kani or Prusti could give bounded or full guarantees for the same property.
 - **Bounded configurations:** at most 8 sets, 4 ways and 64-byte lines. Larger caches use the same code paths, but they weren't exercised.
 - **Address locality:** each input's addresses fall within a 64 KiB window above a single base address. This window is what makes conflicts frequent; widely separated address pairs within one input were not explored.
 - **Short campaign:** 5 minutes on 6 cores. Longer campaigns, and a release-profile build, are future work.
-- **Not yet covered:** LRU correctness, timing bounds, and the Prime+Probe defense.
+- **LRU only:** the `lru` harness checks the LRU policy; FIFO and Random replacement are not checked against a model.
+- **Not yet covered:** timing bounds and the Prime+Probe defense.
 
 ## 8. Reproducing
 

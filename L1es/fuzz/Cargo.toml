@@ -23,3 +23,9 @@ name = "transparency"
 path = "fuzz_targets/transparency.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "lru"
+path = "fuzz_targets/lru.rs"
+test = false
+doc = false

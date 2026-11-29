@@ -57,6 +57,7 @@ AFL_FUZZER_LOOPCOUNT=1 target/debug/transparency < out/transparency/default/cras
 |---------|----------------|
 | `smoke` | Random read/write/flush/access sequences on a tiny cache; fails only on panics. Toolchain check. |
 | `transparency` | **Transparency**: over random cache configurations (direct-mapped / set-associative / fully associative, 1–8 sets, 1–4 ways, 1–64 B lines, LRU/FIFO/Random) and random read/write/flush/access/peek/preload sequences, every value read through the cache equals a flat reference memory, and after flushing everything main memory alone matches it. Input format is documented at the top of the harness. |
+| `lru` | **LRU correctness**: over random LRU cache configurations (1–8 sets, 1–8 ways, 1–64 B lines) and random read/write/access/flush/peek/preload sequences, every hit/miss and every eviction matches a reference least-to-most-recently-used list per set. |
 
 ## Findings
 
