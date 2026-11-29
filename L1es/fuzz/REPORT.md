@@ -1,0 +1,154 @@
+# L1es Fuzzing Report: AFL++ (afl.rs)
+
+**Project:** Verified Cache Simulator (Benjamin Flin, Robert Boada). This covers the AFL++ part of the tool comparison in the proposal.
+**Date:** 2026-11-26
+**Code under test:** commit `a2d629e` (memory-backed cache simulator). The only addition is a library target (`src/lib.rs`, plus the matching `Cargo.toml`/`main.rs` changes) so harnesses can call the simulator; no simulator logic was changed. **No bugs were fixed. Findings are reported only.**
+
+## 1. Summary
+
+| | |
+|---|---|
+| Harnesses | 2 (`smoke`, `transparency`) |
+| Total executions | 13.3 M (8.15 M `transparency` + 5.16 M `smoke`) |
+| Crashes saved | 66, all from one root cause (F1) |
+| Hangs | 0 |
+| Transparency violations | **0**: every execution that did not hit F1 satisfied the transparency property |
+
+**F1:** `Cache::preload` and `Memory::load` panic with an arithmetic overflow when a preload runs past address `u64::MAX` (debug builds). Severity: low. This is a robustness bug, not a transparency violation.
+
+## 2. Setup
+
+| Item | Value |
+|---|---|
+| Fuzzer | AFL++ 4.33c through afl.rs (`cargo-afl` / `afl` 0.15.20) |
+| Toolchain | rustc 1.87.0, debug profile (overflow checks and debug assertions on) |
+| Instrumentation | afl.rs LLVM sanitizer coverage, persistent mode |
+| Machine | Ubuntu, Linux 6.8, 20 cores |
+| Campaign | 5 min wall-clock; 4 instances on `transparency`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
+| System config | `kernel.core_pattern=core` (needed; see §6) |
+
+### Harnesses
+
+**`smoke`**: random sequences of read, write, flush and access on a fixed 4-set, 2-way, 16-byte-line cache, using 16-bit addresses. It has no oracle: it fails only on a panic. Its purpose is to validate the toolchain.
+
+**`transparency`**: checks the proposal's *Transparency* property: the cache is invisible; it may change timing but never data.
+
+- **Configuration space** (decoded from the input): direct-mapped, set-associative and fully associative caches; 1–8 sets, 1–4 ways, 1–64-byte lines; LRU, FIFO and Random replacement.
+- **Operations:** read, write, flush, access, peek and preload. Addresses are a 64-bit base plus a 16-bit offset, so the whole address space is reachable, including the very top.
+- **Oracle:** a flat reference memory (address → byte, where unwritten bytes read as 0).
+  1. Every `read` and `peek` through the cache returns the reference value.
+  2. After every touched address is flushed, main memory alone equals the reference, so no write-back was lost or stale.
+
+The input format is documented at the top of `fuzz_targets/transparency.rs`.
+
+## 3. Campaign results
+
+| Harness | Instance | Execs | Execs/s | Corpus | Stability | Edges | Crashes | Hangs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| transparency | main | 1,991,719 | 6,615 | 414 | 94.15% | 838 / 3098 | 22 | 0 |
+| transparency | s1 | 1,980,942 | 6,596 | 441 | 94.15% | 838 / 3098 | 17 | 0 |
+| transparency | s2 | 2,953,370 | 9,836 | 429 | 94.15% | 838 / 3098 | 20 | 0 |
+| transparency | s3 | 1,223,102 | 4,059 | 429 | 94.15% | 838 / 3098 | 7 | 0 |
+| smoke | main | 3,072,772 | 10,229 | 124 | 91.82% | 379 / 2582 | 0 | 0 |
+| smoke | s1 | 2,082,584 | 6,937 | 131 | 91.82% | 379 / 2582 | 0 | 0 |
+
+The edge totals count every instrumented edge in the binary, including the attack modules and std code that these harnesses never call. The coverage percentage therefore understates coverage of the cache and memory code.
+
+**Triage:** all 66 crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`.
+
+## 4. Findings
+
+### F1: Address overflow in `preload` / `Memory::load`
+
+| | |
+|---|---|
+| Severity | Low (robustness; no data corruption) |
+| Found by | `transparency`; 66 of 66 crashes |
+| Sites | `src/memory.rs:63` (`Memory::load`) and `src/cache.rs:164` (`Cache::preload`) |
+| Status | **Open, not fixed** |
+
+**Description.** Both functions compute each byte's address as `addr + i as u64`. When a preload starts within `len - 1` bytes of `u64::MAX`, the addition overflows. In debug builds this panics.
+
+**Call path:**
+```
+transparency::main::{{closure}}   fuzz_targets/transparency.rs:102
+l1es::cache::Cache::preload        src/cache.rs:162
+l1es::memory::Memory::load         src/memory.rs:63   <- panics
+```
+
+**Minimal reproducer.** `findings/F1-preload-overflow.bin` (21 bytes, minimized with `afl-tmin`):
+
+```
+00000000: 3030 3030 30ff ffff ffff ffff ff30 3030  00000........000
+00000010: 3059 0000 17                             0Y...
+```
+Decoded:
+- header: direct-mapped, 1 set, 64-byte lines, base address `0xffffffffffffffff`
+- op 0: a read (not needed to trigger the bug; `afl-tmin` kept it)
+- op 1 (`59 00 00 17`): preload 8 bytes at `0xffffffffffffffff`
+
+Equivalent unit test:
+```rust
+let mut c = Cache::new(4, 2, 16);
+c.preload(u64::MAX, &[1, 2, 3]);   // panics: attempt to add with overflow
+```
+Replay: `AFL_FUZZER_LOOPCOUNT=1 target/debug/transparency < findings/F1-preload-overflow.bin`
+
+**Second, hidden site.** `Cache::preload` calls `Memory::load` first, so the fuzzer only ever saw the panic in `memory.rs`. In a throwaway copy with only the `memory.rs` site patched, the same input panics at `src/cache.rs:164`. Both sites need the same decision.
+
+**Behaviour depends on the build profile.** Release builds have overflow checks off, so the addition wraps silently. In a release build, `preload(u64::MAX, &[1,2,3])` stores the bytes at `0xffffffffffffffff`, `0x0` and `0x1`, and reads return 1, 2, 3 (checked in the throwaway copy). The same call therefore panics in debug and succeeds in release.
+
+**Impact.**
+- Only `preload` (memory initialisation) is affected.
+- `read`, `write`, `flush` and `access` never do address arithmetic past the line base, and the fuzzer found no failures in them.
+- No wrong data is ever returned, so this is **not** a transparency violation.
+- The CLI demos only preload at fixed low or kernel addresses (for example `0xffff_8880_0000_0000`), far from `u64::MAX`, so the CLI is unaffected.
+
+**Open design question (for the team).** What should happen when a preload crosses the top of the address space?
+- (a) Wrap at 2^64, like hardware address arithmetic. Use `wrapping_add` at both sites; the release behaviour already matches this.
+- (b) Reject the call. Return an error, or panic with an explicit message in every build profile.
+
+Either way, the debug and release builds should agree.
+
+## 5. Harness validation (mutation testing)
+
+A clean run only means something if the harness can detect violations. Three realistic transparency bugs were planted in `src/cache.rs`, one at a time. Each was fuzzed from the seed corpus, and `cache.rs` was restored afterwards (checksum verified).
+
+| Mutant | Detected | Time to first crash | Failing check |
+|---|---|---|---|
+| M1: dirty line not written back on eviction | yes | < 1 s | memory matches the reference after flushing everything |
+| M2: `flush` discards dirty data | yes | < 1 s | memory matches the reference after flushing everything |
+| M3: `preload` leaves a stale cached copy | yes | < 1 s | memory matches the reference after flushing everything |
+
+*Caveat:* these runs used a build in which F1 had been worked around and `Memory` used a deterministic map. That kept F1 from masking the mutants. Neither change affects what the harness checks.
+
+## 6. Other observations (not bugs)
+
+1. **Nondeterminism lowers stability (91.8–94.2%).**
+   - Cause: `Memory` stores lines in a `std::collections::HashMap`, which is seeded randomly on each run, so identical inputs take slightly different code paths.
+   - Evidence: in an experimental build using `BTreeMap`, stability rose to 99.8%.
+   - Effect: this doesn't affect correctness, but it makes AFL++'s coverage feedback noisier.
+   - For the team: consider a deterministic map, or a fixed-seed hasher, for fuzzing builds.
+2. **Ubuntu crash reporting hides crashes.** With the default `core_pattern`, which pipes core dumps to apport, AFL++ files every crash as a *timeout*. A planted panic went unreported as a crash until `core_pattern` was set to `core`.
+3. **Persistent-mode replay.** afl.rs harness binaries stop themselves (`SIGSTOP`) after one input when run outside AFL++. Set `AFL_FUZZER_LOOPCOUNT=1` to replay a single input.
+4. **Toolchain pinning.** The latest `cargo-afl` needs Rust 1.88. On Rust 1.87, `cargo-afl` 0.15.20 was used; the `afl` crate version in `fuzz/Cargo.toml` must match it.
+
+## 7. Limitations
+
+- **Fuzzing gives evidence, not proof.** 8.15 M executions found no transparency violation, but that doesn't rule one out. Kani or Prusti could give bounded or full guarantees for the same property.
+- **Bounded configurations:** at most 8 sets, 4 ways and 64-byte lines. Larger caches use the same code paths, but they weren't exercised.
+- **Address locality:** each input's addresses fall within a 64 KiB window above a single base address. This window is what makes conflicts frequent; widely separated address pairs within one input were not explored.
+- **Short campaign:** 5 minutes on 6 cores. Longer campaigns, and a release-profile build, are future work.
+- **Not yet covered:** LRU correctness, timing bounds, and the Prime+Probe defense.
+
+## 8. Reproducing
+
+```bash
+echo core | sudo tee /proc/sys/kernel/core_pattern   # once per boot
+cd L1es/fuzz
+cargo afl build
+mkdir -p out
+AFL_SKIP_CPUFREQ=1 cargo afl fuzz -V 300 -M main -i seeds/transparency -o out/transparency target/debug/transparency
+AFL_SKIP_CPUFREQ=1 cargo afl fuzz -V 300 -S s1   -i seeds/transparency -o out/transparency target/debug/transparency
+# ...more -S instances as cores allow
+```

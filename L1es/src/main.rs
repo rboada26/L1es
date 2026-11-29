@@ -1,10 +1,9 @@
 // src/main.rs
 
-mod line;
-mod memory;
-mod set;
-mod cache;
-mod cache_config;
+// Simulator core lives in the library (src/lib.rs); re-import it so
+// `crate::cache::...` paths in the CLI modules keep working.
+use l1es::{line, memory, set, cache, cache_config, attacks};
+
 mod config_demo;
 mod simulator;
 mod cli;
@@ -12,14 +11,6 @@ mod measurement;
 
 use clap::Parser;
 use std::fs;
-
-pub mod attacks {
-    pub mod prime_probe;
-    pub mod flush_reload;
-    pub mod spectre_sim;
-    pub mod meltdown_sim;
-    pub mod covert_channel;
-}
 
 fn main() {
     let cli = cli::Cli::parse();

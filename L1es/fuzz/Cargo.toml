@@ -1,0 +1,25 @@
+[package]
+name = "l1es-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Keep this crate out of any parent workspace.
+[workspace]
+
+[dependencies]
+# Pinned to match the installed cargo-afl (0.15.20); the two must agree.
+afl = "=0.15.20"
+l1es = { package = "L1es", path = ".." }
+
+[[bin]]
+name = "smoke"
+path = "fuzz_targets/smoke.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "transparency"
+path = "fuzz_targets/transparency.rs"
+test = false
+doc = false

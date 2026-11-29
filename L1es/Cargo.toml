@@ -15,6 +15,10 @@ unused_imports = "allow"
 unused_variables = "allow"
 dead_code = "allow"
 
+[lib]
+name = "l1es"
+path = "src/lib.rs"
+
 [[bin]]
 name = "l1es"
 path = "src/main.rs"

@@ -1,0 +1,65 @@
+# Fuzzing L1es with AFL++ (afl.rs)
+
+Harnesses live in `fuzz_targets/`, seed inputs in `seeds/<harness>/`.
+
+## One-time setup
+
+```bash
+# cargo-afl must match the `afl` version pinned in Cargo.toml (0.15.20).
+# 0.15.20 is the newest release that installs on Rust 1.87.
+cargo install cargo-afl --version 0.15.20 --locked
+cargo afl config --build          # builds AFL++ (skip if already built)
+```
+
+## Before each fuzzing session (resets on reboot)
+
+Ubuntu pipes core dumps to apport, which makes AFL++ report crashes as
+timeouts. Send them straight to a file instead:
+
+```bash
+echo core | sudo tee /proc/sys/kernel/core_pattern
+```
+
+## Build and run
+
+```bash
+cd fuzz
+cargo afl build                   # instrumented debug build (overflow checks on)
+mkdir -p out
+AFL_SKIP_CPUFREQ=1 cargo afl fuzz -i seeds/smoke -o out/smoke target/debug/smoke
+```
+
+Add `-V <seconds>` for a time-boxed run and `AFL_NO_UI=1` for plain-text output.
+Results land in `out/<harness>/default/{crashes,hangs,queue}` and stats in
+`fuzzer_stats`.
+
+For longer campaigns run one main and several secondary instances sharing
+an output directory (one per spare core):
+
+```bash
+cargo afl fuzz -M main -i seeds/transparency -o out/transparency target/debug/transparency
+cargo afl fuzz -S s1   -i seeds/transparency -o out/transparency target/debug/transparency
+```
+
+## Reproducing a crash
+
+Harness binaries run in AFL++ persistent mode; outside the fuzzer set
+`AFL_FUZZER_LOOPCOUNT=1` so they process one input and exit (otherwise the
+process stops itself waiting for the fuzzer):
+
+```bash
+AFL_FUZZER_LOOPCOUNT=1 target/debug/transparency < out/transparency/default/crashes/id:000000,...
+```
+
+## Harnesses
+
+| Harness | What it checks |
+|---------|----------------|
+| `smoke` | Random read/write/flush/access sequences on a tiny cache; fails only on panics. Toolchain check. |
+| `transparency` | **Transparency**: over random cache configurations (direct-mapped / set-associative / fully associative, 1–8 sets, 1–4 ways, 1–64 B lines, LRU/FIFO/Random) and random read/write/flush/access/peek/preload sequences, every value read through the cache equals a flat reference memory, and after flushing everything main memory alone matches it. Input format is documented at the top of the harness. |
+
+## Findings
+
+See [REPORT.md](REPORT.md) for campaign results, findings (reported, not
+fixed), harness validation and limitations. Minimized reproducers are in
+`findings/`.
