@@ -1,6 +1,8 @@
 // src/set.rs
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::relations::associative;
 use crate::line::CacheLine;
 use crate::cache_config::ReplacementPolicy;
 
@@ -19,14 +21,17 @@ pub struct CacheSet {
 
 impl CacheSet {
 
-    pub open spec fn valid(&self) -> bool{
-        forall |i: int|  
+    pub open spec fn valid(&self) -> bool {
+        &&& self.lines.len() == self.associativity 
+        &&& self.fifo_index < self.associativity   // also implies associativity > 0
+        &&& forall |i: int|  
             0 <= i < self.lines.len()
             ==> #[trigger] self.lines[i].data.len() == self.line_size@
     }
 
     /// Create a new cache set with given associativity and line size
     pub fn new(associativity: usize, line_size: usize, policy: ReplacementPolicy) -> (res: Self) 
+        requires associativity > 0,   // fifo_index starts at 0, and valid() needs 0 < associativity
         ensures {
             &&& res == CacheSet {
                 associativity: associativity,
@@ -148,17 +153,104 @@ impl CacheSet {
         None
     }
 
-}
 
-}
+    /// Find LRU (Least Recently Used) victim
+    fn find_lru_victim(&self) -> (res: usize)
+        requires self.valid() && self.lines.len() > 0 
+        ensures {
+            &&& res < self.lines.len()
+            &&& forall |i: int|
+                0 <= i < self.lines.len()
+                ==> self.lines[res as int].last_access <= #[trigger] self.lines[i].last_access
+        },
+    {
+        let mut lru_idx = 0;
+        let mut oldest_time = self.lines[0].last_access;
+        
+        for i in 0..self.lines.len()
+            invariant 
+                oldest_time == self.lines[lru_idx as int].last_access,
+                i <= self.lines.len(),
+                lru_idx < self.lines.len(),
+                lru_idx <= i,
+                forall |j: int| 0 <= j < i ==> oldest_time <= #[trigger] self.lines[j].last_access,
+        {
+            if self.lines[i].last_access < oldest_time {
+                oldest_time = self.lines[i].last_access;
+                lru_idx = i;
+            }
+        }
+        
+        lru_idx
+    }
 
-impl CacheSet {
+    /// Find FIFO (First In, First Out) victim
+    fn find_fifo_victim(&mut self) -> (res: usize)
+        requires self.valid(),
+        ensures {
+            &&& res == old(self).fifo_index
+            &&& final(self).valid()
+            &&& *final(self) == (CacheSet {
+                fifo_index: ((old(self).fifo_index + 1) % old(self).associativity as int) as usize,
+                ..*old(self)
+            })
+        },
+    {
+        let victim = self.fifo_index;
+        self.fifo_index = (self.fifo_index + 1) % self.associativity;
+        victim
+    }
     
+    /// Find random victim
+    fn find_random_victim(&self) -> (res: usize)
+        requires self.associativity > 0 
+        returns (self.access_count as usize) % self.associativity
+    {
+        // Simple pseudo-random based on access count
+        (self.access_count as usize) % self.associativity
+    }
+
     /// Choose the way to fill on a miss: an invalid line if there is one,
     /// otherwise a victim chosen by the replacement policy. Does not modify
     /// the victim; the caller writes it back (if dirty) and refills it.
-    pub fn choose_victim(&mut self) -> usize {
-        if let Some(way) = self.lines.iter().position(|line| !line.valid) {
+    pub fn choose_victim(&mut self) -> (res: usize)
+        requires old(self).valid(),
+        ensures {
+            &&& res < final(self).lines.len()
+            &&& final(self).valid()
+            // only the FIFO pointer can change; the victim itself is not modified
+            &&& *final(self) == (CacheSet { fifo_index: final(self).fifo_index, ..*old(self) })
+            &&& if exists|i: int| 0 <= i < old(self).lines.len() && !#[trigger] old(self).lines[i].valid {
+                // an invalid line is free: use the first one, no policy state touched
+                &&& !old(self).lines[res as int].valid
+                &&& forall|i: int| 0 <= i < res ==> #[trigger] old(self).lines[i].valid
+                &&& final(self).fifo_index == old(self).fifo_index
+            } else {
+                // set is full: the replacement policy picks
+                match old(self).replacement_policy {
+                    ReplacementPolicy::LRU => {
+                        &&& forall|i: int| 0 <= i < old(self).lines.len() ==>
+                                old(self).lines[res as int].last_access <= #[trigger] old(self).lines[i].last_access
+                        &&& final(self).fifo_index == old(self).fifo_index
+                    },
+                    ReplacementPolicy::FIFO => {
+                        &&& res == old(self).fifo_index
+                        &&& final(self).fifo_index ==
+                                ((old(self).fifo_index + 1) % old(self).associativity as int) as usize
+                    },
+                    ReplacementPolicy::Random => {
+                        &&& res == (old(self).access_count as usize) % old(self).associativity
+                        &&& final(self).fifo_index == old(self).fifo_index
+                    },
+                }
+            }
+        },
+    {
+        if let Some(way) = self.lines.iter().position(|line: &CacheLine| -> (b: bool)
+            ensures b == !line.valid
+        {
+            !line.valid
+        }) {
             return way;
         }
 
@@ -168,34 +260,32 @@ impl CacheSet {
             ReplacementPolicy::Random => self.find_random_victim(),
         }
     }
+
+
+}
+
+}
+
+impl CacheSet {
     
-    /// Find LRU (Least Recently Used) victim
-    fn find_lru_victim(&self) -> usize {
-        let mut lru_idx = 0;
-        let mut oldest_time = self.lines[0].last_access;
+
+    
+    // /// Find LRU (Least Recently Used) victim
+    // fn find_lru_victim(&self) -> usize {
+    //     let mut lru_idx = 0;
+    //     let mut oldest_time = self.lines[0].last_access;
         
-        for (i, line) in self.lines.iter().enumerate() {
-            if line.last_access < oldest_time {
-                oldest_time = line.last_access;
-                lru_idx = i;
-            }
-        }
+    //     for (i, line) in self.lines.iter().enumerate() {
+    //         if line.last_access < oldest_time {
+    //             oldest_time = line.last_access;
+    //             lru_idx = i;
+    //         }
+    //     }
         
-        lru_idx
-    }
+    //     lru_idx
+    // }
     
-    /// Find FIFO (First In, First Out) victim
-    fn find_fifo_victim(&mut self) -> usize {
-        let victim = self.fifo_index;
-        self.fifo_index = (self.fifo_index + 1) % self.associativity;
-        victim
-    }
-    
-    /// Find random victim
-    fn find_random_victim(&self) -> usize {
-        // Simple pseudo-random based on access count
-        (self.access_count as usize) % self.associativity
-    }
+
     
     /// Get hit rate for this set
     pub fn hit_rate(&self) -> f64 {

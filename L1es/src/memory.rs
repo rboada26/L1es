@@ -187,6 +187,13 @@ verus! {
             }
         }
 
+        /// `self` is `old` after writing `data` to the line at `base`: the view gets the new line,
+        /// `writes` goes up by one, nothing else changes.
+        pub open spec fn wrote_line(&self, old: &Memory, base: u64, data: Seq<u8>) -> bool {
+            &&& *self == (Memory { lines: self.lines, writes: (old.writes + 1) as u64, ..*old })
+            &&& self@ == old@.insert(base, data)
+        }
+
         /// Write a full line (counted as a memory access).
         pub fn write_line(&mut self, base: u64, data: &[u8]) 
             requires {
@@ -196,14 +203,8 @@ verus! {
                 &&& data.len() == self.line_size
             },
             ensures {
-                // only `writes` and `lines` change; `lines` is described via the view below
-                &&& *final(self) == (Memory {
-                        writes: (old(self).writes + 1) as u64,
-                        lines: final(self).lines,
-                        ..*old(self)
-                    })
                 &&& final(self).valid()
-                &&& final(self)@ == old(self)@.insert(base, data@)
+                &&& final(self).wrote_line(old(self), base, data@)
             },
         {
             proof {
@@ -213,6 +214,8 @@ verus! {
             debug_assert_eq!(data.len(), self.line_size, "line data has wrong length");
             self.writes += 1;
             self.lines.insert(base, vstd::slice::slice_to_vec(data));
+            // state the view change directly; Verus doesn't derive it through `wrote_line` alone
+            assert(self@ == old(self)@.insert(base, data@));
         }
 
         /// Abstract byte at `a`: offset `a % line_size` within the line containing `a`.
