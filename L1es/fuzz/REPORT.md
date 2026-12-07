@@ -1,20 +1,21 @@
 # L1es Fuzzing Report: AFL++ (afl.rs)
 
 **Project:** Verified Cache Simulator (Benjamin Flin, Robert Boada). This covers the AFL++ part of the tool comparison in the proposal.
-**Date:** 2026-11-26
+**Date:** 2026-11-26, updated 2026-12-07 (1-hour campaigns, `competitive` harness)
 **Code under test:** commit `a2d629e` (memory-backed cache simulator). The only addition is a library target (`src/lib.rs`, plus the matching `Cargo.toml`/`main.rs` changes) so harnesses can call the simulator; no simulator logic was changed. **No bugs were fixed. Findings are reported only.**
 
 ## 1. Summary
 
 | | |
 |---|---|
-| Harnesses | 4 (`smoke`, `transparency`, `lru`, `fifo`) |
-| Total executions | 32.5 M (8.15 M `transparency` + 10.0 M `lru` + 9.15 M `fifo` + 5.16 M `smoke`) |
-| Crashes saved | 314 from two root causes: 66 × F1 (`transparency`), 248 × F2 (`fifo`) |
+| Harnesses | 5 (`smoke`, `transparency`, `lru`, `fifo`, `competitive`) |
+| Total executions | 127 M: 32.5 M in 5-minute campaigns (§3) + 94.5 M in 1-hour campaigns (§3.1) |
+| Crashes saved | 703 from two root causes: 140 × F1 (`transparency`), 563 × F2 (`fifo`) |
 | Hangs | 0 |
 | Transparency violations | **0**: every execution that did not hit F1 satisfied the transparency property |
 | LRU violations | **0**: every hit/miss outcome and every eviction matched the reference LRU model |
 | FIFO violations | **F2**: after a flush, FIFO can evict the *newest* line instead of the oldest |
+| Competitiveness violations | **0**: in 32.6 M executions, LRU and FIFO with 2h ways never missed more than 2h/(h+1) · OPT_h + h times |
 
 **F1:** `Cache::preload` and `Memory::load` panic with an arithmetic overflow when a preload runs past address `u64::MAX` (debug builds). Severity: low. This is a robustness bug, not a transparency violation.
 
@@ -28,7 +29,7 @@
 | Toolchain | rustc 1.87.0, debug profile (overflow checks and debug assertions on) |
 | Instrumentation | afl.rs LLVM sanitizer coverage, persistent mode |
 | Machine | Ubuntu, Linux 6.8, 20 cores |
-| Campaigns | 5 min wall-clock each: 4 instances on `transparency`, `lru` and `fifo`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
+| Campaigns | Round 1: 5 min wall-clock each: 4 instances on `transparency`, `lru` and `fifo`, 2 on `smoke` (one `-M` main plus `-S` secondaries each). Round 2: the same layout for 1 hour each, plus 4 instances on `competitive` for 1 hour. |
 | System config | `kernel.core_pattern=core` (needed; see §6) |
 
 ### Harnesses
@@ -69,7 +70,17 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
   - Peek and preload change nothing.
 - **Seeds:** the campaign started from five seeds that do not reach the failing case (plain rotation, hits, peek/preload, several sets, direct-mapped), and all five pass. A hand-written seed that does trigger F2 (`findings/F2-handwritten-flush-middle.bin`) was set aside before fuzzing, so the fuzzer had to find F2 on its own.
 
+**`competitive`**: checks the *competitiveness with OPT* properties: LRU is 2-competitive with the optimal offline policy given twice the cache, and FIFO's worst case matches LRU's.
+
+- **Theorem checked** (Sleator & Tarjan 1985): an LRU or FIFO cache with k lines misses at most k/(k − h + 1) · OPT_h + h times on any request sequence, where OPT_h is the number of misses of Belady's optimal policy (evict the line whose next use is farthest in the future) with h lines. With k = 2h the bound is 2h/(h + 1) · OPT_h + h, which is below 2 · OPT_h + h.
+- **Per set:** each set is an independent paging problem, so the simulator's set with k = 2h ways is compared with an OPT model of that set with h ways, computed in the harness.
+- **Configuration space:** LRU and FIFO; set-associative (1–8 sets) and fully associative; h = 1–4 (k = 2–8 ways); 4-byte lines.
+- **Operations:** reads and writes only, over 1–64 distinct lines, up to 1,024 requests. Flushes are excluded because the theorem is about demand paging, which has no flush; this also keeps F2 out.
+- **Check:** at the end, for every set, `(h + 1) · misses ≤ 2h · OPT_h + h · (h + 1)` (the bound in integers).
+
 ## 3. Campaign results
+
+Round 1 (5 minutes per campaign):
 
 | Harness | Instance | Execs | Execs/s | Corpus | Stability | Edges | Crashes | Hangs |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -91,6 +102,24 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
 The edge totals count every instrumented edge in the binary, including the attack modules and std code that these harnesses never call. The coverage percentage therefore understates coverage of the cache and memory code.
 
 **Triage:** all 66 `transparency` crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`. All 248 `fifo` crashes fail the same check ("wrong line evicted") across sets 0–6, and in every one of them a line in the failing set was flushed before the bad eviction. That makes them one root cause (F2). The first appeared 0.3 s into the campaign. The `lru` and `smoke` campaigns saved no crashes.
+
+### 3.1 One-hour campaigns
+
+The same harnesses and seeds were rerun for 1 hour each, from scratch (separate output directory), on the same unmodified code. `competitive` was added in this round.
+
+| Harness | Instances | Execs | Edges (main) | Stability | Crashes | Hangs |
+|---|---:|---:|---:|---:|---:|---:|
+| transparency | 4 | 9,316,621 | 839 / 3098 | 93.92% | 74 (all F1) | 0 |
+| lru | 4 | 12,549,474 | 824 / 3528 | 94.05% | 0 | 0 |
+| fifo | 4 | 22,467,453 | 833 / 3525 | 94.24% | 315 (all F2) | 0 |
+| smoke | 2 | 17,555,473 | 379 / 2582 | 91.56% | 0 | 0 |
+| competitive | 4 | 32,606,328 | 619 / 3132 | 91.60% | 0 | 0 |
+
+**Triage:** all 74 `transparency` crashes panic at `src/memory.rs:63` (F1). All 315 `fifo` crashes fail "wrong line evicted", and every one of those inputs contains a flush (F2). No new root causes.
+
+**Observations:**
+- **Coverage plateaued within 5 minutes.** Edge counts after 1 hour match round 1 almost exactly (transparency 838 → 839; lru, fifo and smoke unchanged). The extra hour exercised the same code with more and longer operation sequences rather than reaching new code.
+- **Throughput per core was lower** (about 600–2,600 execs/s against 4,000–10,000 in round 1). Inputs grow longer as the corpus evolves, and 18 instances plus unrelated builds shared 20 cores. Total executions were still about 3× round 1.
 
 ## 4. Findings
 
@@ -207,6 +236,16 @@ A clean run only means something if the harness can detect violations. Three rea
 
 L3 is an *equivalent mutant*: no test could tell it apart from the original. Empty lines always have `last_access == 0` (`CacheLine::new` and `invalidate` both set it), while filled lines have timestamps of at least 1, because the global timestamp is incremented before every fill. The LRU search therefore already picks an empty line first, and removing the explicit step changes no behaviour.
 
+**`competitive` harness.** Three bugs were planted in `src/set.rs`, one at a time, in a throwaway copy of the crate. Each was fuzzed from the seed corpus for 120 s on one core.
+
+| Mutant | Detected | Time to first crash | Failing check |
+|---|---|---|---|
+| C1: LRU evicts the *most* recently used line | yes | 8 s | LRU with 8 ways missed 70 times; OPT with 4 ways missed 34; bound 58.4 |
+| C2: FIFO pointer never advances (always evicts way 0) | yes | 14 s | FIFO with 8 ways missed 63 times; OPT with 4 ways missed 34; bound 58.4 |
+| C3: a hit does not refresh recency | no (expected) | none in 120 s | none |
+
+C3 survives by design: an LRU whose hits don't refresh recency behaves like FIFO, and FIFO satisfies the same competitive bound, so this property cannot tell the two apart. The `lru` harness catches the same bug as L2 in under a second. Each harness checks a different property, so they cover each other's blind spots.
+
 ## 6. Other observations (not bugs)
 
 1. **Nondeterminism lowers stability (91.8–94.2%).**
@@ -220,13 +259,14 @@ L3 is an *equivalent mutant*: no test could tell it apart from the original. Emp
 
 ## 7. Limitations
 
-- **Fuzzing gives evidence, not proof.** 8.15 M (transparency) and 10.0 M (LRU) executions found no violation, but that doesn't rule one out.
+- **Fuzzing gives evidence, not proof.** 17.5 M (transparency), 22.6 M (LRU) and 32.6 M (competitiveness) executions found no violation, but that doesn't rule one out.
 - **The FIFO harness had no separate mutation testing.** It is the mutation-tested LRU harness with only the reference model changed. Its seeds without flushes all pass, and it found a real bug, so it neither falsely alarms on correct FIFO behaviour nor misses this incorrect one. Kani or Prusti could give bounded or full guarantees for the same property.
 - **Bounded configurations:** at most 8 sets, 4 ways and 64-byte lines. Larger caches use the same code paths, but they weren't exercised.
 - **Address locality:** each input's addresses fall within a 64 KiB window above a single base address. This window is what makes conflicts frequent; widely separated address pairs within one input were not explored.
-- **Short campaign:** 5 minutes on 6 cores. Longer campaigns, and a release-profile build, are future work.
+- **Campaign length:** 5 minutes, then 1 hour, per harness. Coverage plateaued within the first 5 minutes. A release-profile build is future work.
 - **Random replacement is not checked against a model** (LRU and FIFO are). Its victim is `access_count % ways`, which has no simple reference behaviour to compare against.
-- **Not yet covered:** timing bounds and the Prime+Probe defense.
+- **The competitive check uses the theorem's bound, including its additive `+ h`.** It catches policies that are far from optimal, but not small deviations that stay within the bound; exact LRU and FIFO behaviour is checked by `lru` and `fifo`.
+- **Not yet covered:** MRU (the simulator has no MRU policy, so MRU correctness and MRU's optimality on looping sequential scans cannot be tested yet) and timing bounds. Prime+Probe defenses were dropped from the project.
 
 ## 8. Reproducing
 
