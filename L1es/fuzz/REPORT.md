@@ -8,14 +8,17 @@
 
 | | |
 |---|---|
-| Harnesses | 3 (`smoke`, `transparency`, `lru`) |
-| Total executions | 23.2 M (8.15 M `transparency` + 10.0 M `lru` + 5.16 M `smoke`) |
-| Crashes saved | 66, all from one root cause (F1) |
+| Harnesses | 4 (`smoke`, `transparency`, `lru`, `fifo`) |
+| Total executions | 32.5 M (8.15 M `transparency` + 10.0 M `lru` + 9.15 M `fifo` + 5.16 M `smoke`) |
+| Crashes saved | 314 from two root causes: 66 × F1 (`transparency`), 248 × F2 (`fifo`) |
 | Hangs | 0 |
 | Transparency violations | **0**: every execution that did not hit F1 satisfied the transparency property |
 | LRU violations | **0**: every hit/miss outcome and every eviction matched the reference LRU model |
+| FIFO violations | **F2**: after a flush, FIFO can evict the *newest* line instead of the oldest |
 
 **F1:** `Cache::preload` and `Memory::load` panic with an arithmetic overflow when a preload runs past address `u64::MAX` (debug builds). Severity: low. This is a robustness bug, not a transparency violation.
+
+**F2:** FIFO replacement evicts the wrong line once a flush has emptied a way and the slot has been refilled. Severity: medium. Data stays correct, but the eviction order, and therefore hit/miss timing, is wrong.
 
 ## 2. Setup
 
@@ -25,7 +28,7 @@
 | Toolchain | rustc 1.87.0, debug profile (overflow checks and debug assertions on) |
 | Instrumentation | afl.rs LLVM sanitizer coverage, persistent mode |
 | Machine | Ubuntu, Linux 6.8, 20 cores |
-| Campaigns | 5 min wall-clock each: 4 instances on `transparency`, 4 on `lru`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
+| Campaigns | 5 min wall-clock each: 4 instances on `transparency`, `lru` and `fifo`, 2 on `smoke` (one `-M` main plus `-S` secondaries each) |
 | System config | `kernel.core_pattern=core` (needed; see §6) |
 
 ### Harnesses
@@ -57,6 +60,15 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
   2. After every operation, the affected set holds exactly the model's lines, so each eviction chose the LRU line.
   3. At the end, every set matches the model.
 
+**`fifo`**: the same harness as `lru`, with the reference model changed to *first in, first out*. It checks FIFO caches only.
+
+- **Oracle:** for each set, a queue of tags in load order, oldest first.
+  - A hit changes nothing; unlike LRU, using a line doesn't affect FIFO order.
+  - A miss appends the tag, first evicting the oldest tag if the set is full.
+  - A flush removes the tag.
+  - Peek and preload change nothing.
+- **Seeds:** the campaign started from five seeds that do not reach the failing case (plain rotation, hits, peek/preload, several sets, direct-mapped), and all five pass. A hand-written seed that does trigger F2 (`findings/F2-handwritten-flush-middle.bin`) was set aside before fuzzing, so the fuzzer had to find F2 on its own.
+
 ## 3. Campaign results
 
 | Harness | Instance | Execs | Execs/s | Corpus | Stability | Edges | Crashes | Hangs |
@@ -69,12 +81,16 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
 | lru | s1 | 2,213,542 | 7,371 | 355 | 94.42% | 824 / 3528 | 0 | 0 |
 | lru | s2 | 2,600,762 | 8,659 | 356 | 94.54% | 824 / 3528 | 0 | 0 |
 | lru | s3 | 2,464,914 | 8,207 | 300 | 94.42% | 824 / 3528 | 0 | 0 |
+| fifo | main | 2,379,656 | 7,907 | 430 | 94.24% | 833 / 3525 | 58 | 0 |
+| fifo | s1 | 2,402,236 | 7,996 | 441 | 94.48% | 833 / 3525 | 64 | 0 |
+| fifo | s2 | 2,018,823 | 6,724 | 385 | 94.12% | 833 / 3525 | 62 | 0 |
+| fifo | s3 | 2,344,763 | 7,806 | 443 | 94.24% | 833 / 3525 | 64 | 0 |
 | smoke | main | 3,072,772 | 10,229 | 124 | 91.82% | 379 / 2582 | 0 | 0 |
 | smoke | s1 | 2,082,584 | 6,937 | 131 | 91.82% | 379 / 2582 | 0 | 0 |
 
 The edge totals count every instrumented edge in the binary, including the attack modules and std code that these harnesses never call. The coverage percentage therefore understates coverage of the cache and memory code.
 
-**Triage:** all 66 `transparency` crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`. The `lru` and `smoke` campaigns saved no crashes.
+**Triage:** all 66 `transparency` crashes were replayed and grouped by panic site and message. All 66 have the same cause: `src/memory.rs:63:21: attempt to add with overflow`. All 248 `fifo` crashes fail the same check ("wrong line evicted") across sets 0–6, and in every one of them a line in the failing set was flushed before the bad eviction. That makes them one root cause (F2). The first appeared 0.3 s into the campaign. The `lru` and `smoke` campaigns saved no crashes.
 
 ## 4. Findings
 
@@ -130,6 +146,44 @@ Replay: `AFL_FUZZER_LOOPCOUNT=1 target/debug/transparency < findings/F1-preload-
 
 Either way, the debug and release builds should agree.
 
+### F2: FIFO evicts the wrong line after a flush
+
+| | |
+|---|---|
+| Severity | Medium (wrong replacement order; data stays correct) |
+| Found by | `fifo`; 248 of 248 crashes, first after 0.3 s. It was also spotted earlier by code review. |
+| Site | `src/set.rs:87–90` (`CacheSet::find_fifo_victim`), together with the "use an empty line first" step in `choose_victim` (`src/set.rs:59`) |
+| Status | **Open, not fixed** |
+
+**Description.**
+- FIFO is implemented as a pointer (`fifo_index`) that rotates over *way numbers*, advancing by one each time a full set evicts.
+- That gives the right order only while ways are filled strictly in rotation.
+- A flush empties a way out of turn, and the next miss refills it immediately through the "empty line first" step, without moving the pointer.
+- The pointer no longer matches load order: it can point at the line just loaded, so FIFO evicts the *newest* line instead of the oldest.
+
+**Minimal reproducer.** `findings/F2-fifo-after-flush.bin` (30 bytes, minimized with `afl-tmin`). Decoded: a set-associative FIFO cache with 1 set, 3 ways and 64-byte lines.
+
+| Op | Action | FIFO order after (oldest first) | Cache |
+|---|---|---|---|
+| 0–2 | read A, B, C | A B C | ways 0, 1, 2 = A, B, C; pointer → way 0 |
+| 3 | flush A | B C | way 0 empty; pointer still → way 0 |
+| 4 | read D | B C D | D fills empty way 0 |
+| 5 | read A (miss, set full) | expected: evict **B** → C D A | **evicts way 0 = D (newest)** → B C A |
+
+Harness output:
+```
+op 5: ... wrong line evicted; FIFO order before (oldest first): [B, C, D], expected victim: B
+```
+Replay: `AFL_FUZZER_LOOPCOUNT=1 target/debug/fifo < findings/F2-fifo-after-flush.bin`
+
+**Impact.**
+- No wrong *data*: the transparency harness covers FIFO configurations and found no violation. The error is in *which* line is evicted.
+- Hit/miss outcomes and cycle counts for FIFO caches are wrong after a flush, which matters for a simulator meant for studying replacement policies and timing side channels.
+- The current CLI doesn't trigger it. Every attack demo uses `Cache::new`, which is always LRU, and the FIFO configurations in `compare` never flush.
+- It would affect any FIFO experiment involving flushes, such as Flush+Reload or Prime+Probe under FIFO.
+
+**Note for the team.** A correct FIFO needs to record load order, for example a per-line load timestamp evicted oldest-first, rather than relying on way position. This is left as a design decision; nothing has been changed.
+
 ## 5. Harness validation (mutation testing)
 
 A clean run only means something if the harness can detect violations. Three realistic transparency bugs were planted in `src/cache.rs`, one at a time. Each was fuzzed from the seed corpus, and `cache.rs` was restored afterwards (checksum verified).
@@ -166,11 +220,12 @@ L3 is an *equivalent mutant*: no test could tell it apart from the original. Emp
 
 ## 7. Limitations
 
-- **Fuzzing gives evidence, not proof.** 8.15 M (transparency) and 10.0 M (LRU) executions found no violation, but that doesn't rule one out. Kani or Prusti could give bounded or full guarantees for the same property.
+- **Fuzzing gives evidence, not proof.** 8.15 M (transparency) and 10.0 M (LRU) executions found no violation, but that doesn't rule one out.
+- **The FIFO harness had no separate mutation testing.** It is the mutation-tested LRU harness with only the reference model changed. Its seeds without flushes all pass, and it found a real bug, so it neither falsely alarms on correct FIFO behaviour nor misses this incorrect one. Kani or Prusti could give bounded or full guarantees for the same property.
 - **Bounded configurations:** at most 8 sets, 4 ways and 64-byte lines. Larger caches use the same code paths, but they weren't exercised.
 - **Address locality:** each input's addresses fall within a 64 KiB window above a single base address. This window is what makes conflicts frequent; widely separated address pairs within one input were not explored.
 - **Short campaign:** 5 minutes on 6 cores. Longer campaigns, and a release-profile build, are future work.
-- **LRU only:** the `lru` harness checks the LRU policy; FIFO and Random replacement are not checked against a model.
+- **Random replacement is not checked against a model** (LRU and FIFO are). Its victim is `access_count % ways`, which has no simple reference behaviour to compare against.
 - **Not yet covered:** timing bounds and the Prime+Probe defense.
 
 ## 8. Reproducing

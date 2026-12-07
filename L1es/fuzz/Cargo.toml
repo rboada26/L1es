@@ -29,3 +29,15 @@ name = "lru"
 path = "fuzz_targets/lru.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fifo"
+path = "fuzz_targets/fifo.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "competitive"
+path = "fuzz_targets/competitive.rs"
+test = false
+doc = false
