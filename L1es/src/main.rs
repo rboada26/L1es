@@ -10,6 +10,7 @@ mod config_demo;
 mod simulator;
 mod cli;
 mod measurement;
+mod paging;
 
 use clap::Parser;
 use std::fs;
