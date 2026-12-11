@@ -468,6 +468,46 @@ proof fn lemma_distinct_empty(reqs: Seq<Page>, a: int)
     assert(reqs.subrange(a, a).to_set() =~= Set::<Page>::empty());
 }
 
+// ---- appending a request (used by the simulator refinement) --------------------------
+
+/// Appending a request doesn't change the run so far.
+pub proof fn lemma_state_push(p: Policy, k: nat, reqs: Seq<Page>, x: Page, t: int)
+    requires 0 <= t <= reqs.len(),
+    ensures state(p, k, reqs.push(x), t) == state(p, k, reqs, t),
+    decreases t,
+{
+    if t > 0 {
+        lemma_state_push(p, k, reqs, x, t - 1);
+        assert(reqs.push(x)[t - 1] == reqs[t - 1]);
+    }
+}
+
+proof fn lemma_faults_in_push(p: Policy, k: nat, reqs: Seq<Page>, x: Page, t: int)
+    requires 0 <= t <= reqs.len(),
+    ensures faults_in(p, k, reqs.push(x), 0, t) == faults_in(p, k, reqs, 0, t),
+    decreases t,
+{
+    if t > 0 {
+        lemma_faults_in_push(p, k, reqs, x, t - 1);
+        lemma_state_push(p, k, reqs, x, t - 1);
+        assert(reqs.push(x)[t - 1] == reqs[t - 1]);
+    }
+}
+
+/// Serving one more request: the policy steps on it, and misses iff it wasn't cached.
+pub proof fn lemma_run_push(p: Policy, k: nat, reqs: Seq<Page>, x: Page)
+    ensures
+        state(p, k, reqs.push(x), reqs.len() + 1int) == step(p, k, state(p, k, reqs, reqs.len() as int), x),
+        faults(p, k, reqs.push(x)) == faults(p, k, reqs)
+            + if state(p, k, reqs, reqs.len() as int).contains(x) { 0nat } else { 1nat },
+{
+    let n = reqs.len() as int;
+    lemma_state_push(p, k, reqs, x, n);
+    lemma_faults_in_push(p, k, reqs, x, n);
+    assert(reqs.push(x)[n] == x);
+    assert(reqs.push(x).len() == n + 1);
+}
+
 // ---- splitting counts -----------------------------------------------------------------
 
 proof fn lemma_faults_split(p: Policy, k: nat, reqs: Seq<Page>, a: int, m: int, b: int)
