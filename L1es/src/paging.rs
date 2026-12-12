@@ -10,6 +10,8 @@ use vstd::prelude::*;
 use crate::cache::HIT_LATENCY;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::{lemma_len_subset, lemma_len_union};
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse, lemma_mod_bound};
 
 verus! {
 
@@ -192,9 +194,18 @@ pub proof fn lru_conservative(k: nat)
 }
 
 pub proof fn fifo_conservative(k: nat)
+    requires k >= 1,
     ensures conservative(Policy::FIFO, k),
 {
-    admit();
+    assert forall|reqs: Seq<Page>, a: int, b: int|
+        0 <= a <= b <= reqs.len() && #[trigger] distinct_in(reqs, a, b) <= k
+        implies #[trigger] faults_in(Policy::FIFO, k, reqs, a, b) <= k
+    by {
+        // more than k misses would be on more than k distinct pages
+        lemma_fifo_fault_pages(k, reqs, a, b);
+        lemma_fault_pages_in_window(Policy::FIFO, k, reqs, a, b);
+        lemma_len_subset(fault_pages(Policy::FIFO, k, reqs, a, b), reqs.subrange(a, b).to_set());
+    }
 }
 
 /// Sleator–Tarjan: a conservative policy with `k` slots is `k/(k-h+1)`-competitive
@@ -344,6 +355,24 @@ pub proof fn mru_is_opt_on_file_scan(base: Page, n: nat, len: nat, k: nat, s: Se
 
 // ---- Goal 3: FIFO's worst case is exactly LRU's ----------------------------------------
 
+/// Goal 1 for FIFO: with `2h` slots it misses at most twice as often as any algorithm
+/// with `h` slots, plus `2h`.
+pub proof fn fifo_2_competitive(h: nat, reqs: Seq<Page>, s: Seq<Set<Page>>)
+    requires
+        h >= 1,
+        is_schedule(s, reqs, h),
+    ensures
+        faults(Policy::FIFO, 2 * h, reqs) <= 2 * loads(s) + 2 * h,
+{
+    let k = 2 * h;
+    fifo_conservative(k);
+    conservative_competitive(Policy::FIFO, k, h, reqs, s);
+    let f = faults(Policy::FIFO, k, reqs);
+    let l = loads(s);
+    assert(f <= 2 * l + 2 * h) by (nonlinear_arith)
+        requires h >= 1, (h + 1) * f <= 2 * h * l + 2 * h * (h + 1);
+}
+
 /// Same guarantee: FIFO gets exactly LRU's bound, for every `k` and `h`.
 pub proof fn fifo_lru_same_bound(k: nat, h: nat, reqs: Seq<Page>, s: Seq<Set<Page>>)
     requires
@@ -353,7 +382,10 @@ pub proof fn fifo_lru_same_bound(k: nat, h: nat, reqs: Seq<Page>, s: Seq<Set<Pag
         (k - h + 1) * faults(Policy::LRU, k, reqs) <= k * loads(s) + k * (k - h + 1),
         (k - h + 1) * faults(Policy::FIFO, k, reqs) <= k * loads(s) + k * (k - h + 1),
 {
-    admit();
+    lru_conservative(k);
+    fifo_conservative(k);
+    conservative_competitive(Policy::LRU, k, h, reqs, s);
+    conservative_competitive(Policy::FIFO, k, h, reqs, s);
 }
 
 /// Neither does better: with equal cache sizes both are exactly `k`-competitive.
@@ -362,6 +394,7 @@ pub proof fn fifo_lru_same_bound(k: nat, h: nat, reqs: Seq<Page>, s: Seq<Set<Pag
 pub proof fn lru_fifo_ratio_tight(k: nat, d: nat, c: nat)
     requires
         k >= 1,
+        k <= u64::MAX, // the sequence uses k + 1 distinct pages
         d >= 1,
     ensures
         exists|reqs: Seq<Page>, s: Seq<Set<Page>>| {
@@ -370,7 +403,26 @@ pub proof fn lru_fifo_ratio_tight(k: nat, d: nat, c: nat)
             &&& d * faults(Policy::FIFO, k, reqs) > (k * d - 1) * loads(s) + c * d
         },
 {
-    admit();
+    // m blocks of k requests through k + 1 pages: LRU and FIFO miss k m times, the
+    // offline schedule loads k pages, then one per later block
+    let m = k * k * d + c * d + 1;
+    let n = k * m;
+    let reqs = cyclic(k, n);
+    let s = cyclic_schedule(k, n);
+    lemma_cyclic_schedule(k, n);
+    lemma_cyclic_faults(Policy::LRU, k, n);
+    lemma_cyclic_faults(Policy::FIFO, k, n);
+    assert(n >= 1 && n - 1 == (m - 1) * k + (k - 1)) by (nonlinear_arith)
+        requires k >= 1, m >= 1, n == k * m;
+    lemma_fundamental_div_mod_converse(n - 1, k as int, m - 1, k - 1);
+    let l = loads(s);
+    assert(l <= k + m - 1);
+    assert(k * d >= 1) by (nonlinear_arith) requires k >= 1, d >= 1;
+    assert((k * d - 1) * l <= (k * d - 1) * (k + m - 1)) by (nonlinear_arith)
+        requires k * d >= 1, l <= k + m - 1;
+    assert(d * n == (k * d - 1) * (k + m - 1) + c * d + k * d + k) by (nonlinear_arith)
+        requires n == k * m, m == k * k * d + c * d + 1;
+    assert(is_schedule(s, reqs, k));
 }
 
 // =====================================================================================
@@ -706,6 +758,305 @@ proof fn lemma_lru_faults_le_distinct(k: nat, reqs: Seq<Page>, a: int, b: int)
             let u = lemma_window_index(reqs, a, b - 1, x);
             lemma_lru_keeps_recent(k, reqs, b - 1, u);
             lemma_distinct_mono(reqs, u, b - 1, a, b);
+        }
+    }
+}
+
+// ---- FIFO is conservative ------------------------------------------------------------
+
+/// Pages the policy missed on in `a .. b`.
+pub open spec fn fault_pages(p: Policy, k: nat, reqs: Seq<Page>, a: int, b: int) -> Set<Page>
+    decreases b - a,
+{
+    if a >= b {
+        Set::empty()
+    } else if is_fault(p, k, reqs, b - 1) {
+        fault_pages(p, k, reqs, a, b - 1).insert(reqs[b - 1])
+    } else {
+        fault_pages(p, k, reqs, a, b - 1)
+    }
+}
+
+/// `x` is among the first `n` entries of `c`.
+pub open spec fn in_front(c: Seq<Page>, n: int, x: Page) -> bool {
+    exists|i: int| 0 <= i < n && i < c.len() && c[i] == x
+}
+
+proof fn lemma_fault_pages_in_window(p: Policy, k: nat, reqs: Seq<Page>, a: int, b: int)
+    requires 0 <= a <= b <= reqs.len(),
+    ensures fault_pages(p, k, reqs, a, b).subset_of(reqs.subrange(a, b).to_set()),
+    decreases b - a,
+{
+    if a < b {
+        lemma_fault_pages_in_window(p, k, reqs, a, b - 1);
+        lemma_distinct_mono(reqs, a, b - 1, a, b);
+        lemma_in_window(reqs, a, b, b - 1);
+    }
+}
+
+proof fn lemma_fifo_len(k: nat, reqs: Seq<Page>, t: int)
+    ensures state(Policy::FIFO, k, reqs, t).len() <= k,
+    decreases t,
+{
+    if t > 0 { lemma_fifo_len(k, reqs, t - 1); }
+}
+
+/// FIFO only changes its list by inserting at the front on a miss. So after `m <= k`
+/// misses since `a`, every page missed on since `a` is still among the first `m` entries.
+proof fn lemma_fifo_keeps(k: nat, reqs: Seq<Page>, a: int, t: int)
+    requires
+        k >= 1,
+        0 <= a <= t <= reqs.len(),
+        faults_in(Policy::FIFO, k, reqs, a, t) <= k,
+    ensures
+        forall|x: Page| #[trigger] fault_pages(Policy::FIFO, k, reqs, a, t).contains(x)
+            ==> in_front(state(Policy::FIFO, k, reqs, t), faults_in(Policy::FIFO, k, reqs, a, t) as int, x),
+    decreases t - a,
+{
+    if a < t {
+        lemma_fifo_keeps(k, reqs, a, t - 1);
+        lemma_fifo_len(k, reqs, t - 1);
+        let c = state(Policy::FIFO, k, reqs, t - 1);
+        let c2 = state(Policy::FIFO, k, reqs, t);
+        let y = reqs[t - 1];
+        let m = faults_in(Policy::FIFO, k, reqs, a, t - 1) as int;
+        if is_fault(Policy::FIFO, k, reqs, t - 1) {
+            assert(c2 == seq![y] + (if c.len() < k { c } else { c.drop_last() }));
+            assert forall|x: Page| #[trigger] fault_pages(Policy::FIFO, k, reqs, a, t).contains(x)
+                implies in_front(c2, m + 1, x)
+            by {
+                if x == y {
+                    assert(c2[0] == y);
+                } else {
+                    assert(fault_pages(Policy::FIFO, k, reqs, a, t - 1).contains(x));
+                    let i = choose|i: int| 0 <= i < m && i < c.len() && c[i] == x;
+                    assert(c2[i + 1] == x);
+                }
+            }
+        } else {
+            assert(c2 == c);
+            assert(fault_pages(Policy::FIFO, k, reqs, a, t) == fault_pages(Policy::FIFO, k, reqs, a, t - 1));
+        }
+    } else {
+        assert(fault_pages(Policy::FIFO, k, reqs, a, t) == Set::<Page>::empty());
+    }
+}
+
+/// While FIFO has missed at most `k` times since `a`, its misses were on distinct pages.
+proof fn lemma_fifo_fault_pages(k: nat, reqs: Seq<Page>, a: int, t: int)
+    requires
+        k >= 1,
+        0 <= a <= t <= reqs.len(),
+    ensures
+        faults_in(Policy::FIFO, k, reqs, a, t) <= k
+            ==> fault_pages(Policy::FIFO, k, reqs, a, t).len() == faults_in(Policy::FIFO, k, reqs, a, t),
+        faults_in(Policy::FIFO, k, reqs, a, t) > k
+            ==> fault_pages(Policy::FIFO, k, reqs, a, t).len() >= k + 1,
+    decreases t - a,
+{
+    if a < t {
+        lemma_fifo_fault_pages(k, reqs, a, t - 1);
+        let f = fault_pages(Policy::FIFO, k, reqs, a, t - 1);
+        let y = reqs[t - 1];
+        if is_fault(Policy::FIFO, k, reqs, t - 1) && faults_in(Policy::FIFO, k, reqs, a, t - 1) <= k {
+            // a page missed on since `a` would still be cached, so `y` is new
+            lemma_fifo_keeps(k, reqs, a, t - 1);
+            if f.contains(y) {
+                let c = state(Policy::FIFO, k, reqs, t - 1);
+                let i = choose|i: int| 0 <= i < faults_in(Policy::FIFO, k, reqs, a, t - 1)
+                    && i < c.len() && c[i] == y;
+                assert(c.contains(y));
+            }
+        }
+    } else {
+        assert(fault_pages(Policy::FIFO, k, reqs, a, t).len() == 0);
+    }
+}
+
+// ---- the lower bound: cycling through k + 1 pages --------------------------------------
+
+/// `n` requests cycling through the `k + 1` pages `0, 1, ..., k, 0, 1, ...`.
+pub open spec fn cyclic(k: nat, n: nat) -> Seq<Page> {
+    Seq::new(n, |t: int| (t % ((k + 1) as int)) as Page)
+}
+
+/// LRU's and FIFO's list before request `t` of `cyclic`: the last `min(t, k)` requests,
+/// newest first.
+pub open spec fn cyclic_state(k: nat, t: int) -> Seq<Page> {
+    Seq::new(if t < k { t as nat } else { k }, |i: int| ((t - 1 - i) % ((k + 1) as int)) as Page)
+}
+
+/// The pages `0 ..= k`.
+pub open spec fn all_pages(k: nat) -> Set<Page> {
+    Seq::new(k + 1, |i: int| i as Page).to_set()
+}
+
+/// The page the offline schedule leaves out after serving request `t`: the one not
+/// requested in `t`'s block of `k` requests.
+pub open spec fn cyclic_hole(k: nat, t: int) -> Page {
+    ((t / (k as int) * k + k) % ((k + 1) as int)) as Page
+}
+
+/// Holds all pages but one, and changes which one only every `k` requests.
+pub open spec fn cyclic_schedule(k: nat, n: nat) -> Seq<Set<Page>> {
+    Seq::new(n + 1, |t: int| if t == 0 { Set::empty() } else { all_pages(k).remove(cyclic_hole(k, t - 1)) })
+}
+
+proof fn lemma_mod_ne(a: int, b: int, m: int)
+    requires m > 0, 0 <= a < b < a + m,
+    ensures a % m != b % m,
+{
+    lemma_fundamental_div_mod(a, m);
+    lemma_fundamental_div_mod(b, m);
+    let q = b / m - a / m;
+    if a % m == b % m {
+        assert(b - a == m * q) by (nonlinear_arith)
+            requires a == m * (a / m) + a % m, b == m * (b / m) + b % m, a % m == b % m, q == b / m - a / m;
+        if q <= 0 {
+            assert(m * q <= 0) by (nonlinear_arith) requires m > 0, q <= 0;
+        } else {
+            assert(m * q >= m) by (nonlinear_arith) requires m > 0, q >= 1;
+        }
+    }
+}
+
+/// The request at `t` is none of the previous `k`.
+proof fn lemma_cyclic_miss(k: nat, t: int)
+    requires k >= 1, k <= u64::MAX, t >= 0,
+    ensures !cyclic_state(k, t).contains((t % ((k + 1) as int)) as Page),
+{
+    let c = cyclic_state(k, t);
+    let y = (t % ((k + 1) as int)) as Page;
+    lemma_mod_bound(t, ((k + 1) as int));
+    assert forall|i: int| 0 <= i < c.len() implies c[i] != y by {
+        lemma_mod_ne(t - 1 - i, t, ((k + 1) as int));
+        lemma_mod_bound(t - 1 - i, ((k + 1) as int));
+    }
+}
+
+proof fn lemma_cyclic_run(p: Policy, k: nat, n: nat, t: int)
+    requires
+        p == Policy::LRU || p == Policy::FIFO,
+        k >= 1, k <= u64::MAX,
+        0 <= t <= n,
+    ensures
+        state(p, k, cyclic(k, n), t) == cyclic_state(k, t),
+        faults_in(p, k, cyclic(k, n), 0, t) == t,
+    decreases t,
+{
+    if t > 0 {
+        lemma_cyclic_run(p, k, n, t - 1);
+        let c = cyclic_state(k, t - 1);
+        let y = cyclic(k, n)[t - 1];
+        assert(y == ((t - 1) % ((k + 1) as int)) as Page);
+        lemma_cyclic_miss(k, t - 1);
+        let c2 = if c.len() < k { seq![y] + c } else { seq![y] + c.drop_last() };
+        assert(state(p, k, cyclic(k, n), t) == c2);
+        assert(c2 =~= cyclic_state(k, t));
+    }
+}
+
+/// LRU and FIFO miss on every request of `cyclic`.
+proof fn lemma_cyclic_faults(p: Policy, k: nat, n: nat)
+    requires p == Policy::LRU || p == Policy::FIFO, k >= 1, k <= u64::MAX,
+    ensures faults(p, k, cyclic(k, n)) == n,
+{
+    lemma_cyclic_run(p, k, n, n as int);
+}
+
+proof fn lemma_all_pages(k: nat)
+    requires k <= u64::MAX,
+    ensures
+        all_pages(k).len() == k + 1,
+        forall|x: int| 0 <= x <= k ==> #[trigger] all_pages(k).contains(x as Page),
+{
+    let q = Seq::new(k + 1, |i: int| i as Page);
+    assert(q.no_duplicates());
+    q.unique_seq_to_set();
+    assert forall|x: int| 0 <= x <= k implies #[trigger] all_pages(k).contains(x as Page) by {
+        assert(q[x] == x as Page);
+    }
+}
+
+/// Requests in one block of `k` share a quotient by `k`, and the next request's
+/// quotient is at most one more.
+proof fn lemma_block(k: nat, t: int)
+    requires k >= 1, t >= 1,
+    ensures (t - 1) / (k as int) == t / (k as int) || t / (k as int) == (t - 1) / (k as int) + 1,
+{
+    lemma_fundamental_div_mod(t - 1, k as int);
+    lemma_fundamental_div_mod(t, k as int);
+    lemma_mod_bound(t - 1, k as int);
+    lemma_mod_bound(t, k as int);
+    let q0 = (t - 1) / (k as int);
+    let q1 = t / (k as int);
+    let d = q1 - q0;
+    assert(k * d == 1 + (t - 1) % (k as int) - t % (k as int)) by (nonlinear_arith)
+        requires t - 1 == k * q0 + (t - 1) % (k as int), t == k * q1 + t % (k as int), d == q1 - q0;
+    if d < 0 {
+        assert(k * d <= -(k as int)) by (nonlinear_arith) requires k >= 1, d <= -1;
+    } else if d > 1 {
+        assert(k * d >= 2 * k) by (nonlinear_arith) requires k >= 1, d >= 2;
+    }
+}
+
+proof fn lemma_cyclic_schedule(k: nat, n: nat)
+    requires k >= 1, k <= u64::MAX,
+    ensures
+        is_schedule(cyclic_schedule(k, n), cyclic(k, n), k),
+        n >= 1 ==> loads(cyclic_schedule(k, n)) <= k + (n - 1) / (k as int),
+{
+    let s = cyclic_schedule(k, n);
+    let r = cyclic(k, n);
+    lemma_all_pages(k);
+    assert forall|t: int| 0 <= t < s.len() implies #[trigger] s[t].len() <= k by {
+        if t > 0 {
+            lemma_mod_bound(((t - 1) / (k as int)) * k + k, ((k + 1) as int));
+            assert(all_pages(k).contains(cyclic_hole(k, t - 1)));
+        }
+    }
+    assert forall|t: int| 0 <= t < r.len() implies #[trigger] s[t + 1].contains(r[t]) by {
+        // t = q k + m with m < k, and the hole is (q + 1) k: between 1 and k past t
+        let q = t / (k as int);
+        lemma_fundamental_div_mod(t, k as int);
+        lemma_mod_bound(t, k as int);
+        assert(q * k + k - t >= 1 && q * k + k - t <= k) by (nonlinear_arith)
+            requires t == k * q + t % (k as int), 0 <= t % (k as int) < k;
+        lemma_mod_ne(t, q * k + k, ((k + 1) as int));
+        lemma_mod_bound(t, ((k + 1) as int));
+        lemma_mod_bound(q * k + k, ((k + 1) as int));
+        assert(all_pages(k).contains((t % ((k + 1) as int)) as Page));
+    }
+    if n >= 1 {
+        lemma_cyclic_loads(k, n, n as int);
+    }
+}
+
+/// Loading the first `k` pages, then one page per block.
+proof fn lemma_cyclic_loads(k: nat, n: nat, t: int)
+    requires k >= 1, k <= u64::MAX, 1 <= t <= n,
+    ensures loads_in(cyclic_schedule(k, n), 0, t) <= k + (t - 1) / (k as int),
+    decreases t,
+{
+    let s = cyclic_schedule(k, n);
+    lemma_all_pages(k);
+    if t == 1 {
+        lemma_mod_bound(k as int, ((k + 1) as int));
+        assert(cyclic_hole(k, 0) == ((0int / (k as int) * k + k) % ((k + 1) as int)) as Page);
+        assert(s[1].difference(s[0]) =~= s[1]);
+        assert(loads_in(s, 0, 0) == 0);
+        assert(0int / (k as int) == 0);
+    } else {
+        lemma_cyclic_loads(k, n, t - 1);
+        lemma_block(k, t - 1);
+        let d = s[t].difference(s[t - 1]);
+        if (t - 2) / (k as int) == (t - 1) / (k as int) {
+            assert(cyclic_hole(k, t - 1) == cyclic_hole(k, t - 2));
+            assert(d =~= Set::<Page>::empty());
+        } else {
+            let h = cyclic_hole(k, t - 2);
+            assert(d.subset_of(Set::<Page>::empty().insert(h)));
+            lemma_len_subset(d, Set::<Page>::empty().insert(h));
         }
     }
 }

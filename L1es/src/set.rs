@@ -49,6 +49,7 @@ impl CacheSet {
                 history: Ghost(Seq::empty()),
             }  
             &&& res.tracks_lru(0)
+            &&& res.tracks_fifo()
             &&& forall|i: int| 0 <= i < res.lines.len() ==> #[trigger] res.lines@[i].new_cache_line(line_size)
             &&& res.lines.len() == associativity as int
             &&& res.valid()
@@ -82,6 +83,7 @@ impl CacheSet {
             }
             lemma_count_valid_none(res.lines@, res.lines.len() as int);
             assert(res.lru_order() =~= Seq::<u64>::empty());
+            assert(res.fifo_order() =~= Seq::<u64>::empty());
             assert forall|i: int| 0 <= i < res.lines.len()
                 implies #[trigger] res.lines[i].data.len() == res.line_size@
             by {
@@ -661,6 +663,152 @@ pub proof fn lemma_lru_fill_victim(lines: Seq<CacheLine>, l: Seq<u64>, now: u64,
             if w1 == v { assert(l.contains(x)); }
             assert(lines2[w1] == lines[w1]);
             assert(l[a - 1] == l[a - 1] && l[b - 1] == l[b - 1]);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// Refinement: with FIFO, a set behaves like the abstract FIFO list of `paging.rs`
+// -------------------------------------------------------------------------------------
+
+impl CacheSet {
+    /// The abstract FIFO list after this set's lookups so far.
+    pub open spec fn fifo_order(&self) -> Seq<u64> {
+        state(Policy::FIFO, self.associativity as nat, self.history@, self.history@.len() as int)
+    }
+
+    /// The lines hold exactly the abstract FIFO list, in insertion order starting at
+    /// `fifo_index`, and the set's miss counter is the abstract FIFO's misses.
+    pub open spec fn tracks_fifo(&self) -> bool {
+        &&& fifo_matches(self.lines@, self.fifo_order(), self.fifo_index as int)
+        &&& self.miss_count == faults(Policy::FIFO, self.associativity as nat, self.history@)
+        &&& self.hit_count + self.miss_count == self.history@.len()
+    }
+}
+
+/// Index in the FIFO list (newest first) of the tag held by way `w`, when the list has
+/// `n` entries and `f` is the way of the oldest one. Ways `f, f+1, ...` (wrapping)
+/// hold the entries from oldest to newest.
+pub open spec fn fifo_pos(f: int, n: int, w: int) -> int {
+    if w < f { f - 1 - w } else { f + n - 1 - w }
+}
+
+/// The way holding list index `i`: the inverse of `fifo_pos`.
+pub open spec fn fifo_way(f: int, n: int, i: int) -> int {
+    if i < f { f - 1 - i } else { f + n - 1 - i }
+}
+
+/// Ways `0 .. l.len()` are valid and the rest are not (the set fills in way order and
+/// never empties); until the set is full the pointer stays at 0; way `w` holds
+/// `l[fifo_pos(f, l.len(), w)]`.
+pub open spec fn fifo_matches(lines: Seq<CacheLine>, l: Seq<u64>, f: int) -> bool {
+    &&& l.len() <= lines.len()
+    &&& 0 <= f < lines.len()
+    &&& (l.len() < lines.len() ==> f == 0)
+    &&& forall|w: int| #![trigger lines[w]] 0 <= w < lines.len() ==> (lines[w].valid <==> w < l.len())
+    &&& forall|w: int| #![trigger lines[w]] 0 <= w < l.len() ==> lines[w].tag == l[fifo_pos(f, l.len() as int, w)]
+}
+
+/// The abstract list holds `x` exactly when some line hits on it.
+pub proof fn lemma_fifo_contains(lines: Seq<CacheLine>, l: Seq<u64>, f: int, x: u64)
+    requires fifo_matches(lines, l, f),
+    ensures
+        l.contains(x) <==> exists|w: int| 0 <= w < lines.len() && (#[trigger] lines[w]).is_hit(x),
+{
+    let n = l.len() as int;
+    if l.contains(x) {
+        let i = choose|i: int| 0 <= i < n && l[i] == x;
+        let w = fifo_way(f, n, i);
+        assert(0 <= w < n && fifo_pos(f, n, w) == i);
+        assert(lines[w].is_hit(x));
+    }
+    if exists|w: int| 0 <= w < lines.len() && (#[trigger] lines[w]).is_hit(x) {
+        let w = choose|w: int| 0 <= w < lines.len() && (#[trigger] lines[w]).is_hit(x);
+        let i = fifo_pos(f, n, w);
+        assert(0 <= i < n && l[i] == x);
+    }
+}
+
+/// Only valid bits and tags matter.
+pub proof fn lemma_fifo_matches_frame(lines: Seq<CacheLine>, lines2: Seq<CacheLine>, l: Seq<u64>, f: int)
+    requires
+        fifo_matches(lines, l, f),
+        lines2.len() == lines.len(),
+        forall|w: int| #![trigger lines2[w]] 0 <= w < lines.len() ==> {
+            &&& lines2[w].valid == lines[w].valid
+            &&& lines2[w].tag == lines[w].tag
+        },
+    ensures fifo_matches(lines2, l, f),
+{
+    assert forall|w: int| #![trigger lines2[w]] 0 <= w < l.len()
+        implies lines2[w].tag == l[fifo_pos(f, l.len() as int, w)]
+    by { assert(lines[w].tag == l[fifo_pos(f, l.len() as int, w)]); }
+}
+
+/// A miss filled into the way `choose_victim` picks (the first invalid way if there is
+/// one, else the way at the pointer, which then advances): FIFO inserts the tag at the
+/// front, dropping the oldest entry if full.
+pub proof fn lemma_fifo_fill(lines: Seq<CacheLine>, l: Seq<u64>, f: int, f2: int, v: int, x: u64, line2: CacheLine)
+    requires
+        fifo_matches(lines, l, f),
+        0 <= v < lines.len(),
+        forall|w: int| 0 <= w < lines.len() ==> !(#[trigger] lines[w]).is_hit(x),
+        (exists|w: int| 0 <= w < lines.len() && !(#[trigger] lines[w]).valid) ==> {
+            &&& !lines[v].valid
+            &&& forall|w: int| 0 <= w < v ==> (#[trigger] lines[w]).valid
+            &&& f2 == f
+        },
+        !(exists|w: int| 0 <= w < lines.len() && !(#[trigger] lines[w]).valid) ==> {
+            &&& v == f
+            &&& f2 == (f + 1) % (lines.len() as int)
+        },
+        line2.valid,
+        line2.tag == x,
+    ensures
+        !l.contains(x),
+        fifo_matches(lines.update(v, line2), crate::paging::step(Policy::FIFO, lines.len() as nat, l, x), f2),
+{
+    let k = lines.len() as int;
+    let n = l.len() as int;
+    let lines2 = lines.update(v, line2);
+    lemma_fifo_contains(lines, l, f, x);
+    if n < k {
+        // the first invalid way is way n
+        assert(!lines[n].valid);
+        assert(v == n) by {
+            if v < n { assert(lines[v].valid); }
+            if v > n { assert(lines[n].valid); }
+        }
+        let l2 = seq![x] + l;
+        assert(crate::paging::step(Policy::FIFO, k as nat, l, x) == l2);
+        assert(f == 0 && f2 == 0);
+        assert forall|w: int| #![trigger lines2[w]] 0 <= w < l2.len()
+            implies lines2[w].tag == l2[fifo_pos(f2, l2.len() as int, w)]
+        by {
+            if w < n { assert(lines[w].tag == l[fifo_pos(f, n, w)]); }
+        }
+    } else {
+        // full: no invalid way, so the victim is the pointer's
+        assert(!(exists|w: int| 0 <= w < lines.len() && !(#[trigger] lines[w]).valid)) by {
+            if exists|w: int| 0 <= w < lines.len() && !(#[trigger] lines[w]).valid {
+                let w = choose|w: int| 0 <= w < lines.len() && !(#[trigger] lines[w]).valid;
+                assert(lines[w].valid);
+            }
+        }
+        let l2 = seq![x] + l.drop_last();
+        assert(crate::paging::step(Policy::FIFO, k as nat, l, x) == l2);
+        if f + 1 < k {
+            assert(f2 == f + 1) by { vstd::arithmetic::div_mod::lemma_small_mod((f + 1) as nat, k as nat); }
+        } else {
+            assert(f2 == 0) by { vstd::arithmetic::div_mod::lemma_mod_self_0(k); }
+        }
+        assert forall|w: int| #![trigger lines2[w]] 0 <= w < l2.len()
+            implies lines2[w].tag == l2[fifo_pos(f2, l2.len() as int, w)]
+        by {
+            if w != v {
+                assert(lines[w].tag == l[fifo_pos(f, n, w)]);
+                assert(fifo_pos(f2, k, w) == fifo_pos(f, k, w) + 1);
+            }
         }
     }
 }

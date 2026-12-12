@@ -5,7 +5,7 @@ use crate::set::CacheSet;
 use crate::line::CacheLine;
 use crate::cache_config::{CacheConfig, CacheType, ReplacementPolicy};
 #[cfg(verus_keep_ghost)]
-use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim};
+use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim, lemma_fifo_contains, lemma_fifo_matches_frame, lemma_fifo_fill};
 use crate::paging::Policy;
 #[cfg(verus_keep_ghost)]
 use crate::paging::lemma_run_push;
@@ -439,11 +439,24 @@ impl Cache {
 
     /// Every set uses LRU and is in step with the abstract LRU list over its history
     /// (`CacheSet::tracks_lru`), with no access time later than the clock.
+    #[verifier::opaque]
     pub open spec fn lru_tracked(&self) -> bool {
         forall|i: int| #![trigger self.sets[i]] 0 <= i < self.sets.len() ==> {
             &&& self.sets[i].replacement_policy == ReplacementPolicy::LRU
             &&& self.sets[i].tracks_lru(self.timestamp)
         }
+    }
+
+    /// The policy each tracking invariant fixes (they are opaque elsewhere).
+    proof fn lemma_tracked_policy(&self, i: int)
+        requires 0 <= i < self.sets.len(),
+        ensures
+            self.lru_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::LRU,
+            self.fifo_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::FIFO,
+    {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
+        assert(self.sets[i] == self.sets[i]);
     }
 
     /// Within a set, valid lines hold different tags (from `unique_lines`).
@@ -472,6 +485,8 @@ impl Cache {
                 &&& new.sets[j].tracks_lru(new.timestamp)
             },
     {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
         assert forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() && j != index implies {
             &&& new.sets[j].replacement_policy == ReplacementPolicy::LRU
             &&& new.sets[j].tracks_lru(new.timestamp)
@@ -510,6 +525,8 @@ impl Cache {
             }),
         ensures new.lru_tracked(),
     {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
         Cache::lemma_lru_other_sets(c0, new, index);
         let s0 = c0.sets[index as int];
         let s1 = new.sets[index as int];
@@ -555,6 +572,8 @@ impl Cache {
             }),
         ensures new.lru_tracked(),
     {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
         Cache::lemma_lru_other_sets(c0, new, index);
         let s0 = c0.sets[index as int];
         let s1 = new.sets[index as int];
@@ -575,12 +594,144 @@ impl Cache {
         assert(s1.lru_order() == crate::set::state_step_lru(s0.lines@.len() as nat, l0, tag));
     }
 
+    // ---------------------------------------------------------------------------------
+    // Refinement: with FIFO, each set runs the abstract FIFO of `paging.rs` on its tags
+    // ---------------------------------------------------------------------------------
+
+    /// Every set uses FIFO and is in step with the abstract FIFO list over its history
+    /// (`CacheSet::tracks_fifo`).
+    #[verifier::opaque]
+    pub open spec fn fifo_tracked(&self) -> bool {
+        forall|i: int| #![trigger self.sets[i]] 0 <= i < self.sets.len() ==> {
+            &&& self.sets[i].replacement_policy == ReplacementPolicy::FIFO
+            &&& self.sets[i].tracks_fifo()
+        }
+    }
+
+    /// A hit in set `index`: the lines keep their valid bits and tags, the pointer
+    /// doesn't move, and the abstract FIFO also hits and doesn't change.
+    proof fn lemma_fifo_tracked_hit(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.fifo_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            c0.sets[index as int].lines@[way as int].is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                &&& s1.lines@ == s0.lines@.update(way as int, CacheLine {
+                        last_access: s1.lines@[way as int].last_access,
+                        access_count: s1.lines@[way as int].access_count,
+                        ..s0.lines@[way as int]
+                    })
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count + 1
+                &&& s1.miss_count == s0.miss_count
+                &&& s1.associativity == s0.associativity
+                &&& s1.replacement_policy == s0.replacement_policy
+                &&& s1.fifo_index == s0.fifo_index
+            }),
+        ensures new.fifo_tracked(),
+    {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        assert(s0.tracks_fifo());
+        lemma_fifo_contains(s0.lines@, s0.fifo_order(), s0.fifo_index as int, tag);
+        lemma_fifo_matches_frame(s0.lines@, s1.lines@, s0.fifo_order(), s0.fifo_index as int);
+        lemma_run_push(Policy::FIFO, s0.associativity as nat, s0.history@, tag);
+        assert(s1.fifo_order() == s0.fifo_order());
+        assert forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() implies {
+            &&& new.sets[j].replacement_policy == ReplacementPolicy::FIFO
+            &&& new.sets[j].tracks_fifo()
+        } by {
+            if j != index { assert(c0.sets[j] == new.sets[j]); }
+        }
+    }
+
+    /// A miss in set `index`, filled into the way `choose_victim` picked: the set still
+    /// tracks FIFO, and the abstract FIFO missed too.
+    proof fn lemma_fifo_tracked_miss(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.fifo_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            forall|w: int| 0 <= w < c0.sets[index as int].lines.len()
+                ==> !(#[trigger] c0.sets[index as int].lines@[w]).is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                // the victim, as `choose_victim` picks it under FIFO
+                &&& (exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid) ==> {
+                        &&& !s0.lines@[way as int].valid
+                        &&& forall|w: int| 0 <= w < way ==> (#[trigger] s0.lines@[w]).valid
+                        &&& s1.fifo_index == s0.fifo_index
+                    }
+                &&& !(exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid) ==> {
+                        &&& way == s0.fifo_index
+                        &&& s1.fifo_index == ((s0.fifo_index + 1) % s0.associativity as int) as usize
+                    }
+                // only the victim's line changes, and it now holds `tag`
+                &&& s1.lines@ == s0.lines@.update(way as int, s1.lines@[way as int])
+                &&& s1.lines@[way as int].valid
+                &&& s1.lines@[way as int].tag == tag
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count
+                &&& s1.miss_count == s0.miss_count + 1
+                &&& s1.associativity == s0.associativity
+                &&& s1.associativity == s0.lines.len()
+                &&& s1.replacement_policy == s0.replacement_policy
+            }),
+        ensures new.fifo_tracked(),
+    {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        assert(s0.tracks_fifo());
+        lemma_fifo_fill(s0.lines@, s0.fifo_order(), s0.fifo_index as int, s1.fifo_index as int,
+            way as int, tag, s1.lines@[way as int]);
+        lemma_run_push(Policy::FIFO, s0.associativity as nat, s0.history@, tag);
+        assert forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() implies {
+            &&& new.sets[j].replacement_policy == ReplacementPolicy::FIFO
+            &&& new.sets[j].tracks_fifo()
+        } by {
+            if j != index { assert(c0.sets[j] == new.sets[j]); }
+        }
+    }
+
+    /// Goal 3 on the simulator: in a cache running LRU or FIFO, a set with `k` ways has
+    /// missed at most `k/(k−h+1)` times as often as any algorithm with `h <= k` slots
+    /// (OPT included) would have on the same tags, plus `k`. Multiplied out.
+    pub proof fn lemma_set_misses_competitive(&self, i: int, h: nat, s: Seq<Set<u64>>)
+        requires
+            self.lru_tracked() || self.fifo_tracked(),
+            0 <= i < self.sets.len(),
+            1 <= h <= self.sets[i].associativity,
+            crate::paging::is_schedule(s, self.sets[i].history@, h),
+        ensures ({
+            let k = self.sets[i].associativity as nat;
+            (k - h + 1) * self.sets[i].miss_count <= k * crate::paging::loads(s) + k * (k - h + 1)
+        }),
+    {
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
+        let k = self.sets[i].associativity as nat;
+        crate::paging::fifo_lru_same_bound(k, h, self.sets[i].history@, s);
+        assert(self.sets[i] == self.sets[i]);
+    }
+
     /// Goal 1 on the simulator: in a cache running LRU, a set with `2h` ways has missed
     /// at most twice as often as any algorithm with `h` slots (OPT included) would have on
     /// the same tags, plus `2h`. `miss_count` is the simulator's own counter.
     pub proof fn lemma_set_misses_2_competitive(&self, i: int, h: nat, s: Seq<Set<u64>>)
         requires
-            self.lru_tracked(),
+            self.lru_tracked() || self.fifo_tracked(),
             0 <= i < self.sets.len(),
             h >= 1,
             self.sets[i].associativity == 2 * h,
@@ -588,7 +739,14 @@ impl Cache {
         ensures
             self.sets[i].miss_count <= 2 * crate::paging::loads(s) + 2 * h,
     {
-        crate::paging::lru_2_competitive(h, self.sets[i].history@, s);
+        reveal(Cache::lru_tracked);
+        reveal(Cache::fifo_tracked);
+        assert(self.sets[i] == self.sets[i]);
+        if self.lru_tracked() {
+            crate::paging::lru_2_competitive(h, self.sets[i].history@, s);
+        } else {
+            crate::paging::fifo_2_competitive(h, self.sets[i].history@, s);
+        }
     }
 
     // ---------------------------------------------------------------------------------
@@ -787,6 +945,8 @@ impl Cache {
             &&& final(self).timestamp == old(self).timestamp + 1
             // with LRU everywhere, every set stays in step with the abstract LRU
             &&& old(self).lru_tracked() ==> final(self).lru_tracked()
+            // with FIFO everywhere, every set stays in step with the abstract FIFO
+            &&& old(self).fifo_tracked() ==> final(self).fifo_tracked()
         }),
     {
         let ghost c0 = *self;
@@ -806,6 +966,9 @@ impl Cache {
                     implies #[trigger] self.sets[j] == c0.sets[j] by {}
                 if c0.lru_tracked() {
                     Cache::lemma_lru_tracked_hit(&c0, self, index, way, tag);
+                }
+                if c0.fifo_tracked() {
+                    Cache::lemma_fifo_tracked_hit(&c0, self, index, way, tag);
                 }
             }
             return (index, way, true, HIT_LATENCY);
@@ -879,10 +1042,19 @@ impl Cache {
             assert(s1.history@ == s0.history@.push(tag));
             assert(s1.hit_count == s0.hit_count && s1.miss_count == s0.miss_count + 1);
             assert(s1.associativity == s0.associativity && s1.replacement_policy == s0.replacement_policy);
+            c0.lemma_tracked_policy(index as int);
             if c0.lru_tracked() {
                 assert(c2.sets[index as int].replacement_policy == ReplacementPolicy::LRU);
                 assert(c2.sets[index as int].lines@ == s0.lines@);
                 Cache::lemma_lru_tracked_miss(&c0, self, index, way, tag);
+            }
+            if c0.fifo_tracked() {
+                assert(c2.sets[index as int].replacement_policy == ReplacementPolicy::FIFO);
+                assert(c2.sets[index as int].lines@ == s0.lines@);
+                assert(c2.sets[index as int].fifo_index == s0.fifo_index);
+                assert(s1.fifo_index == c3.sets[index as int].fifo_index);
+                c0.lemma_set_valid(index as int);
+                Cache::lemma_fifo_tracked_miss(&c0, self, index, way, tag);
             }
         }
         (index, way, false, cycles)
@@ -908,6 +1080,8 @@ impl Cache {
             },
             // with LRU everywhere, every set stays in step with the abstract LRU
             old(self).lru_tracked() ==> final(self).lru_tracked(),
+            // with FIFO everywhere, every set stays in step with the abstract FIFO
+            old(self).fifo_tracked() ==> final(self).fifo_tracked(),
     {
         let (set, way, _hit, cycles) = self.get_line(address);
         let (_, _, offset) = self.decompose_address(address);
