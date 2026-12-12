@@ -1,13 +1,15 @@
 // src/main.rs
+#![cfg_attr(verus_keep_ghost, feature(allocator_ext))] // Entry<_, _, A> in the or_insert_with assume_specification
 
 // Simulator core lives in the library (src/lib.rs); re-import it so
 // `crate::cache::...` paths in the CLI modules keep working.
-use l1es::{line, memory, set, cache, cache_config, attacks};
+use l1es::{line, memory, set, cache, cache_config, attacks, paging};
 
 mod config_demo;
 mod simulator;
 mod cli;
 mod measurement;
+
 
 use clap::Parser;
 use std::fs;
