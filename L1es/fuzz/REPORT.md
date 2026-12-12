@@ -1,20 +1,21 @@
 # L1es Fuzzing Report: AFL++ (afl.rs)
 
 **Project:** Verified Cache Simulator (Benjamin Flin, Robert Boada). This covers the AFL++ part of the tool comparison in the proposal.
-**Date:** 2026-11-26, updated 2026-12-07 (1-hour campaigns, `competitive` harness)
-**Code under test:** commit `a2d629e` (memory-backed cache simulator). The only addition is a library target (`src/lib.rs`, plus the matching `Cargo.toml`/`main.rs` changes) so harnesses can call the simulator; no simulator logic was changed. **No bugs were fixed. Findings are reported only.**
+**Date:** 2026-11-26, updated 2026-12-07 (1-hour campaigns, `competitive` harness) and 2026-12-11 (MRU harnesses, §3.2)
+**Code under test:** commit `a2d629e` (memory-backed cache simulator). The only addition is a library target (`src/lib.rs`, plus the matching `Cargo.toml`/`main.rs` changes) so harnesses can call the simulator; no simulator logic was changed. **No bugs were fixed. Findings are reported only.** Round 3 (§3.2) runs on commit `c1433f7` and later: the teammate's Verus-annotated simulator plus the new MRU policy.
 
 ## 1. Summary
 
 | | |
 |---|---|
-| Harnesses | 5 (`smoke`, `transparency`, `lru`, `fifo`, `competitive`) |
-| Total executions | 127 M: 32.5 M in 5-minute campaigns (§3) + 94.5 M in 1-hour campaigns (§3.1) |
-| Crashes saved | 703 from two root causes: 140 × F1 (`transparency`), 563 × F2 (`fifo`) |
+| Harnesses | 7 (`smoke`, `transparency`, `lru`, `fifo`, `competitive`, `mru`, `mru_scan`) |
+| Total executions | 173 M: 32.5 M in 5-minute campaigns (§3) + 94.5 M in 1-hour campaigns (§3.1) + 45.9 M in 1-hour MRU campaigns (§3.2) |
+| Crashes saved | 784 from two root causes: 221 × F1 (`transparency`), 563 × F2 (`fifo`) |
 | Hangs | 0 |
 | Transparency violations | **0**: every execution that did not hit F1 satisfied the transparency property |
 | LRU violations | **0**: every hit/miss outcome and every eviction matched the reference LRU model |
 | FIFO violations | **F2**: after a flush, FIFO can evict the *newest* line instead of the oldest |
+| MRU violations | **0**: every MRU eviction matched the reference model (18.5 M executions), and on looping scans MRU's misses always equalled OPT's (15.2 M executions) |
 | Competitiveness violations | **0**: in 32.6 M executions, LRU and FIFO with 2h ways never missed more than 2h/(h+1) · OPT_h + h times |
 
 **F1:** `Cache::preload` and `Memory::load` panic with an arithmetic overflow when a preload runs past address `u64::MAX` (debug builds). Severity: low. This is a robustness bug, not a transparency violation.
@@ -78,6 +79,15 @@ The input format is documented at the top of `fuzz_targets/transparency.rs`.
 - **Operations:** reads and writes only, over 1–64 distinct lines, up to 1,024 requests. Flushes are excluded because the theorem is about demand paging, which has no flush; this also keeps F2 out.
 - **Check:** at the end, for every set, `(h + 1) · misses ≤ 2h · OPT_h + h · (h + 1)` (the bound in integers).
 
+**`mru`**: the same harness as `lru` for MRU caches. The reference list evicts the *most* recently used tag (the newest end) instead of the least.
+
+**`mru_scan`**: checks that MRU is optimal on looping scans (`mru_is_opt_on_loop` and `mru_is_opt_on_file_scan` in `src/paging.rs`, both currently `admit()`ted, i.e. assumed rather than proven).
+
+- **Requests:** a loop over n distinct lines repeated until `len` requests. By default the loop is a file of contiguous lines 0, 1, …, n − 1; the input can also give any order of up to 64 distinct line numbers.
+- **Configuration space:** MRU only; set-associative (1–8 sets) and fully associative; k = 1–8 ways; 1–64-byte lines; n = 1–64; up to 2,048 requests mixing read, write and access.
+- **Per set:** the requests that land in one set of a looping scan are themselves a looping scan, so each set is checked on its own.
+- **Check:** for every set, the simulator's MRU misses **equal** OPT's (Belady, computed in the harness) with the same k. This is exact equality, not a bound.
+
 ## 3. Campaign results
 
 Round 1 (5 minutes per campaign):
@@ -120,6 +130,20 @@ The same harnesses and seeds were rerun for 1 hour each, from scratch (separate 
 **Observations:**
 - **Coverage plateaued within 5 minutes.** Edge counts after 1 hour match round 1 almost exactly (transparency 838 → 839; lru, fifo and smoke unchanged). The extra hour exercised the same code with more and longer operation sequences rather than reaching new code.
 - **Throughput per core was lower** (about 600–2,600 execs/s against 4,000–10,000 in round 1). Inputs grow longer as the corpus evolves, and 18 instances plus unrelated builds shared 20 cores. Total executions were still about 3× round 1.
+
+### 3.2 MRU campaigns (round 3)
+
+Code under test: the teammate's Verus-annotated simulator merged into this branch, plus the MRU policy (`c1433f7`). `transparency` now also picks MRU, so it was rerun. 1 hour each, 4 instances each.
+
+| Harness | Execs | Edges (main) | Stability | Crashes | Hangs |
+|---|---:|---:|---:|---:|---:|
+| mru | 18,461,183 | 839 / 3561 | 94.16% | 0 | 0 |
+| mru_scan | 15,231,120 | 722 / 3256 | 92.24% | 0 | 0 |
+| transparency | 12,256,791 | 849 / 3128 | 93.99% | 81 (all F1) | 0 |
+
+**Triage:** all 81 `transparency` crashes panic in `Memory::load`, now at `src/memory.rs:261` after the Verus changes. This is still F1. The teammate's Verus contract for `Memory::load` now *requires* `addr + bytes.len() <= u64::MAX`, so the verified code rejects the overflowing case by precondition; the unchecked call from `Cache::preload` still panics in debug builds.
+
+**No MRU violations, no MRU transparency violations,** and MRU equalled OPT on every looping scan tried.
 
 ## 4. Findings
 
@@ -246,6 +270,16 @@ L3 is an *equivalent mutant*: no test could tell it apart from the original. Emp
 
 C3 survives by design: an LRU whose hits don't refresh recency behaves like FIFO, and FIFO satisfies the same competitive bound, so this property cannot tell the two apart. The `lru` harness catches the same bug as L2 in under a second. Each harness checks a different property, so they cover each other's blind spots.
 
+**MRU harnesses.** Three bugs were planted in the MRU code in `src/set.rs`, one at a time, in a throwaway copy. Each was fuzzed for 120 s with each harness.
+
+| Mutant | `mru` | `mru_scan` |
+|---|---|---|
+| R1: MRU evicts the *least* recently used line (`>` changed to `<`) | caught in 1.7 s | caught in 0.04 s (60 misses vs OPT's 46) |
+| R2: victim selection skips the "use an empty line first" step | caught in 0.02 s | caught before fuzzing began: all 5 seeds fail, so AFL++ refuses to start |
+| R3: a hit does not refresh recency | caught in 0.05 s | caught in 0.08 s (47 misses vs OPT's 46) |
+
+R2 is not equivalent for MRU, unlike L3 for LRU. Empty lines have `last_access == 0`, which LRU would pick anyway, but MRU never picks them, so without the explicit step an MRU set only ever uses one way. R3 shows the value of an exact check: it costs only one extra miss on a looping scan and is still caught.
+
 ## 6. Other observations (not bugs)
 
 1. **Nondeterminism lowers stability (91.8–94.2%).**
@@ -259,14 +293,15 @@ C3 survives by design: an LRU whose hits don't refresh recency behaves like FIFO
 
 ## 7. Limitations
 
-- **Fuzzing gives evidence, not proof.** 17.5 M (transparency), 22.6 M (LRU) and 32.6 M (competitiveness) executions found no violation, but that doesn't rule one out.
+- **Fuzzing gives evidence, not proof.** 29.7 M (transparency), 22.6 M (LRU), 32.6 M (competitiveness), 18.5 M (MRU) and 15.2 M (MRU on looping scans) executions found no violation, but that doesn't rule one out.
 - **The FIFO harness had no separate mutation testing.** It is the mutation-tested LRU harness with only the reference model changed. Its seeds without flushes all pass, and it found a real bug, so it neither falsely alarms on correct FIFO behaviour nor misses this incorrect one. Kani or Prusti could give bounded or full guarantees for the same property.
 - **Bounded configurations:** at most 8 sets, 4 ways and 64-byte lines. Larger caches use the same code paths, but they weren't exercised.
 - **Address locality:** each input's addresses fall within a 64 KiB window above a single base address. This window is what makes conflicts frequent; widely separated address pairs within one input were not explored.
 - **Campaign length:** 5 minutes, then 1 hour, per harness. Coverage plateaued within the first 5 minutes. A release-profile build is future work.
 - **Random replacement is not checked against a model** (LRU and FIFO are). Its victim is `access_count % ways`, which has no simple reference behaviour to compare against.
 - **The competitive check uses the theorem's bound, including its additive `+ h`.** It catches policies that are far from optimal, but not small deviations that stay within the bound; exact LRU and FIFO behaviour is checked by `lru` and `fifo`.
-- **Not yet covered:** MRU (the simulator has no MRU policy, so MRU correctness and MRU's optimality on looping sequential scans cannot be tested yet) and timing bounds. Prime+Probe defenses were dropped from the project.
+- **MRU optimality is tested only on looping scans,** the case the theorem covers; on other request patterns MRU is not expected to be optimal.
+- **Not yet covered:** timing bounds. Prime+Probe defenses were dropped from the project.
 
 ## 8. Reproducing
 

@@ -14,7 +14,7 @@
 //     [1] log2(sets)      0..=3   (ignored by fully associative)
 //     [2] ways            1..=4   (set-associative only)
 //     [3] log2(line size) 0..=6   (1..=64 bytes)
-//     [4] replacement     0 = LRU, 1 = FIFO, 2 = Random
+//     [4] replacement     0 = LRU, 1 = FIFO, 2 = Random, 3 = MRU
 //     [5..13] base address (u64 LE); every op address is base + offset
 //   ops (4 bytes each): [opcode, offset lo, offset hi, value]
 //     0 read   1 write   2 flush   3 access   4 peek   5 preload
@@ -34,10 +34,11 @@ fn build_cache(h: &[u8]) -> Cache {
     let sets = 1usize << (h[1] % 4);
     let ways = 1 + (h[2] % 4) as usize;
     let line = 1usize << (h[3] % 7);
-    let policy = match h[4] % 3 {
+    let policy = match h[4] % 4 {
         0 => ReplacementPolicy::LRU,
         1 => ReplacementPolicy::FIFO,
-        _ => ReplacementPolicy::Random,
+        2 => ReplacementPolicy::Random,
+        _ => ReplacementPolicy::MRU,
     };
     let config = match h[0] % 3 {
         0 => CacheConfig::direct_mapped(sets * line, line),

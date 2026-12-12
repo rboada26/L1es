@@ -41,3 +41,15 @@ name = "competitive"
 path = "fuzz_targets/competitive.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "mru"
+path = "fuzz_targets/mru.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "mru_scan"
+path = "fuzz_targets/mru_scan.rs"
+test = false
+doc = false
