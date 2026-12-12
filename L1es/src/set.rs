@@ -9,6 +9,10 @@ use crate::paging::Policy;
 #[cfg(verus_keep_ghost)]
 use crate::paging::{state, faults};
 
+// Under Kani, a set's ways live in a fixed-size array instead of on the heap; see fixed_vec.rs.
+#[cfg(kani)]
+type Vec<T> = crate::fixed_vec::FixedVec<T, { crate::fixed_vec::MAX_WAYS }>;
+
 verus! {
 
 pub struct CacheSet {

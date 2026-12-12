@@ -2,7 +2,18 @@
 
 use vstd::prelude::*;
 
+#[cfg(not(kani))]
 use std::collections::HashMap;
+// Under Kani, `HashMap` means the array-backed stand-in below; everything else is unchanged.
+#[cfg(kani)]
+use flat_map::FlatMap as HashMap;
+// Under Kani, line bytes live in fixed-size arrays instead of on the heap; see fixed_vec.rs.
+#[cfg(kani)]
+type Vec<T> = crate::fixed_vec::FixedVec<T, { crate::fixed_vec::LINE_BYTES }>;
+#[cfg(kani)]
+macro_rules! vec {
+    ($elem:expr; $n:expr) => { Vec::from_elem($elem, $n) };
+}
 
 /// Default main-memory access latency in cycles (matches the old hard-coded miss cost).
 
@@ -213,7 +224,10 @@ verus! {
             debug_assert_eq!(base, self.line_base(base), "unaligned line write");
             debug_assert_eq!(data.len(), self.line_size, "line data has wrong length");
             self.writes += 1;
+            #[cfg(not(kani))]
             self.lines.insert(base, vstd::slice::slice_to_vec(data));
+            #[cfg(kani)]
+            self.lines.insert(base, Vec::from_slice(data));
             // state the view change directly; Verus doesn't derive it through `wrote_line` alone
             assert(self@ == old(self)@.insert(base, data@));
         }
@@ -305,7 +319,62 @@ verus! {
                 .unwrap_or(0)
         }
     }
-} 
+}
+
+/// Stand-in for `HashMap` when checking with Kani: one slot per possible key, so a lookup is a
+/// single array index. Hashing a symbolic address makes Kani's formulas explode, and even a
+/// linear search costs a copy of the search code per entry; an index costs neither.
+/// Keys are line base addresses, which the Kani harnesses keep below `CAPACITY`.
+/// Provides just the `HashMap` methods `Memory` uses.
+#[cfg(kani)]
+pub mod flat_map {
+    use std::marker::PhantomData;
+
+    /// One past the largest key. Must cover the harnesses' address range (`N` in cache.rs).
+    pub const CAPACITY: usize = 16;
+
+    pub struct FlatMap<K, V> {
+        slots: [Option<V>; CAPACITY],
+        _key: PhantomData<K>,
+    }
+
+    impl<V> FlatMap<u64, V> {
+        pub fn new() -> Self {
+            FlatMap { slots: Default::default(), _key: PhantomData }
+        }
+
+        /// The slot for `key`. A key outside the range is a harness bug, or a cache bug
+        /// computing a wrong address; the run checks this assertion so it can't go unnoticed.
+        fn slot(&self, key: u64) -> usize {
+            assert!(key < CAPACITY as u64, "FlatMap key out of range");
+            key as usize
+        }
+
+        pub fn get(&self, key: &u64) -> Option<&V> {
+            self.slots[self.slot(*key)].as_ref()
+        }
+
+        pub fn insert(&mut self, key: u64, value: V) -> Option<V> {
+            let i = self.slot(key);
+            self.slots[i].replace(value)
+        }
+
+        pub fn entry(&mut self, key: u64) -> Entry<'_, V> {
+            let i = self.slot(key);
+            Entry { slot: &mut self.slots[i] }
+        }
+    }
+
+    pub struct Entry<'a, V> {
+        slot: &'a mut Option<V>,
+    }
+
+    impl<'a, V> Entry<'a, V> {
+        pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
+            self.slot.get_or_insert_with(default)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

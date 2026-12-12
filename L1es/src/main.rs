@@ -11,6 +11,8 @@ mod simulator;
 mod cli;
 mod measurement;
 mod paging;
+#[cfg(kani)]
+mod fixed_vec;
 
 use clap::Parser;
 use std::fs;
