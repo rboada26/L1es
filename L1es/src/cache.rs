@@ -1378,6 +1378,7 @@ mod tests {
             CacheConfig::direct_mapped(256, 16),
             CacheConfig::set_associative(256, 16, 4, ReplacementPolicy::FIFO),
             CacheConfig::fully_associative(256, 16, ReplacementPolicy::Random),
+            CacheConfig::set_associative(256, 16, 4, ReplacementPolicy::MRU),
         ];
         for config in configs {
             let name = config.name.clone();
@@ -1391,5 +1392,61 @@ mod tests {
                 assert_eq!(c.read(i * 16 + 3).0, i as u8, "{name}: line {i}");
             }
         }
+    }
+
+    // ---- MRU ------------------------------------------------------------------------
+    // Fully associative, 4 ways, 16-byte lines: line n lives at address n * 16.
+    fn mru4() -> Cache {
+        Cache::from_config(CacheConfig::fully_associative(4 * 16, 16, ReplacementPolicy::MRU))
+    }
+    fn resident(c: &Cache) -> Vec<u64> {
+        let mut tags: Vec<u64> = c.sets[0].lines.iter().filter(|l| l.valid).map(|l| l.tag).collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    #[test]
+    fn mru_fills_empty_lines_before_evicting() {
+        let mut c = mru4();
+        for n in 0..4u64 {
+            assert!(!c.access(n * 16).0, "line {n} should miss");
+        }
+        assert_eq!(resident(&c), vec![0, 1, 2, 3], "no eviction while lines are empty");
+    }
+
+    #[test]
+    fn mru_evicts_most_recently_used_line() {
+        let mut c = mru4();
+        for n in 0..4u64 {
+            c.access(n * 16);
+        }
+        // Line 3 was used last; line 4 must replace it.
+        c.access(4 * 16);
+        assert_eq!(resident(&c), vec![0, 1, 2, 4]);
+        // A hit makes line 1 the most recent, so line 5 replaces line 1.
+        assert!(c.access(16).0);
+        c.access(5 * 16);
+        assert_eq!(resident(&c), vec![0, 2, 4, 5]);
+    }
+
+    #[test]
+    fn mru_beats_lru_on_looping_scan() {
+        // Loop over 5 lines on a 4-way cache, 10 times. LRU always evicts the
+        // line needed next, so it misses on every access. MRU misses 16 times, which
+        // equals OPT (Belady) on this sequence: MRU is optimal on looping scans.
+        let scan = |policy| {
+            let mut c = Cache::from_config(CacheConfig::fully_associative(4 * 16, 16, policy));
+            let mut misses = 0;
+            for _ in 0..10 {
+                for n in 0..5u64 {
+                    if !c.access(n * 16).0 {
+                        misses += 1;
+                    }
+                }
+            }
+            misses
+        };
+        assert_eq!(scan(ReplacementPolicy::LRU), 50);
+        assert_eq!(scan(ReplacementPolicy::MRU), 16);
     }
 }
