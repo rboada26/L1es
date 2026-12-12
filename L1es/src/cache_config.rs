@@ -16,6 +16,7 @@ pub enum ReplacementPolicy {
     LRU,
     FIFO,
     Random,
+    MRU,
 }
 
 
@@ -91,6 +92,7 @@ impl CacheConfigs{
             CacheConfig::set_associative(32 * 1024, 64, 8, ReplacementPolicy::LRU),
             CacheConfig::set_associative(32 * 1024, 64, 4, ReplacementPolicy::FIFO),
             CacheConfig::set_associative(32 * 1024, 64, 4, ReplacementPolicy::Random),
+            CacheConfig::set_associative(32 * 1024, 64, 4, ReplacementPolicy::MRU),
             
             // Fully associative caches
             CacheConfig::fully_associative(8 * 1024, 64, ReplacementPolicy::LRU),

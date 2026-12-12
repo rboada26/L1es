@@ -202,6 +202,37 @@ impl CacheSet {
         lru_idx
     }
 
+    /// Find MRU (Most Recently Used) victim: the line with the newest access time.
+    /// Mirror image of `find_lru_victim`.
+    fn find_mru_victim(&self) -> (res: usize)
+        requires self.valid() && self.lines.len() > 0
+        ensures {
+            &&& res < self.lines.len()
+            &&& forall |i: int|
+                0 <= i < self.lines.len()
+                ==> #[trigger] self.lines[i].last_access <= self.lines[res as int].last_access
+        },
+    {
+        let mut mru_idx = 0;
+        let mut newest_time = self.lines[0].last_access;
+
+        for i in 0..self.lines.len()
+            invariant
+                newest_time == self.lines[mru_idx as int].last_access,
+                i <= self.lines.len(),
+                mru_idx < self.lines.len(),
+                mru_idx <= i,
+                forall |j: int| 0 <= j < i ==> #[trigger] self.lines[j].last_access <= newest_time,
+        {
+            if self.lines[i].last_access > newest_time {
+                newest_time = self.lines[i].last_access;
+                mru_idx = i;
+            }
+        }
+
+        mru_idx
+    }
+
     /// Find FIFO (First In, First Out) victim
     fn find_fifo_victim(&mut self) -> (res: usize)
         requires self.valid(),
@@ -260,6 +291,11 @@ impl CacheSet {
                         &&& res == (old(self).access_count as usize) % old(self).associativity
                         &&& final(self).fifo_index == old(self).fifo_index
                     },
+                    ReplacementPolicy::MRU => {
+                        &&& forall|i: int| 0 <= i < old(self).lines.len() ==>
+                                #[trigger] old(self).lines[i].last_access <= old(self).lines[res as int].last_access
+                        &&& final(self).fifo_index == old(self).fifo_index
+                    },
                 }
             }
         },
@@ -276,6 +312,7 @@ impl CacheSet {
             ReplacementPolicy::LRU => self.find_lru_victim(),
             ReplacementPolicy::FIFO => self.find_fifo_victim(),
             ReplacementPolicy::Random => self.find_random_victim(),
+            ReplacementPolicy::MRU => self.find_mru_victim(),
         }
     }
 
