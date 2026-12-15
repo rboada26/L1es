@@ -5,7 +5,7 @@ use crate::set::CacheSet;
 use crate::line::CacheLine;
 use crate::cache_config::{CacheConfig, CacheType, ReplacementPolicy};
 #[cfg(verus_keep_ghost)]
-use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim, lemma_fifo_contains, lemma_fifo_matches_frame, lemma_fifo_fill};
+use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim, lemma_fifo_contains, lemma_fifo_matches_frame, lemma_fifo_fill, lemma_mru_fill_victim};
 use crate::paging::Policy;
 #[cfg(verus_keep_ghost)]
 use crate::paging::lemma_run_push;
@@ -457,9 +457,11 @@ impl Cache {
         ensures
             self.lru_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::LRU,
             self.fifo_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::FIFO,
+            self.mru_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::MRU,
     {
         reveal(Cache::lru_tracked);
         reveal(Cache::fifo_tracked);
+        reveal(Cache::mru_tracked);
         assert(self.sets[i] == self.sets[i]);
     }
 
@@ -709,6 +711,155 @@ impl Cache {
         }
     }
 
+    // ---------------------------------------------------------------------------------
+    // Refinement: with MRU, each set runs the abstract MRU of `paging.rs` on its tags
+    // ---------------------------------------------------------------------------------
+
+    /// Every set uses MRU and is in step with the abstract MRU list over its history
+    /// (`CacheSet::tracks_mru`), with no access time later than the clock.
+    #[verifier::opaque]
+    pub open spec fn mru_tracked(&self) -> bool {
+        forall|i: int| #![trigger self.sets[i]] 0 <= i < self.sets.len() ==> {
+            &&& self.sets[i].replacement_policy == ReplacementPolicy::MRU
+            &&& self.sets[i].tracks_mru(self.timestamp)
+        }
+    }
+
+    /// Sets other than `index` are untouched and the clock only moved forward.
+    proof fn lemma_mru_other_sets(c0: &Cache, new: &Cache, index: usize)
+        requires
+            c0.mru_tracked(),
+            c0.timestamp <= new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+        ensures
+            forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() && j != index ==> {
+                &&& new.sets[j].replacement_policy == ReplacementPolicy::MRU
+                &&& new.sets[j].tracks_mru(new.timestamp)
+            },
+    {
+        reveal(Cache::mru_tracked);
+        assert forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() && j != index implies {
+            &&& new.sets[j].replacement_policy == ReplacementPolicy::MRU
+            &&& new.sets[j].tracks_mru(new.timestamp)
+        } by {
+            assert(c0.sets[j] == new.sets[j]);
+            let l = c0.sets[j].lines@;
+            lemma_lru_matches_frame(l, l, c0.sets[j].mru_order(), c0.timestamp, new.timestamp);
+        }
+    }
+
+    /// A hit in set `index`: MRU, like LRU, moves the tag to the front.
+    proof fn lemma_mru_tracked_hit(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.valid(),
+            c0.mru_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            c0.timestamp < new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            c0.sets[index as int].lines@[way as int].is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                &&& s1.lines@ == s0.lines@.update(way as int, CacheLine {
+                        last_access: new.timestamp,
+                        access_count: (s0.lines@[way as int].access_count + 1) as u64,
+                        ..s0.lines@[way as int]
+                    })
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count + 1
+                &&& s1.miss_count == s0.miss_count
+                &&& s1.associativity == s0.associativity
+                &&& s1.replacement_policy == s0.replacement_policy
+            }),
+        ensures new.mru_tracked(),
+    {
+        reveal(Cache::mru_tracked);
+        Cache::lemma_mru_other_sets(c0, new, index);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        assert(s0.tracks_mru(c0.timestamp));
+        c0.lemma_unique_tags(index as int);
+        c0.lemma_set_valid(index as int);
+        lemma_lru_hit(s0.lines@, s0.mru_order(), c0.timestamp, new.timestamp, way as int, s1.lines@[way as int]);
+        lemma_run_push(Policy::MRU, s0.associativity as nat, s0.history@, tag);
+        assert(s1.mru_order() == crate::set::state_step_lru(s0.lines@.len() as nat, s0.mru_order(), tag));
+    }
+
+    /// A miss in set `index`, filled into a free way if there was one, otherwise the most
+    /// recently used: the set still tracks MRU, and the abstract MRU missed too.
+    proof fn lemma_mru_tracked_miss(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.valid(),
+            c0.mru_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            c0.timestamp < new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            forall|w: int| 0 <= w < c0.sets[index as int].lines.len()
+                ==> !(#[trigger] c0.sets[index as int].lines@[w]).is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                &&& (exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid)
+                        ==> !s0.lines@[way as int].valid
+                &&& !(exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid)
+                        ==> forall|w: int| 0 <= w < s0.lines.len()
+                            ==> (#[trigger] s0.lines@[w]).last_access <= s0.lines@[way as int].last_access
+                &&& s1.lines@ == s0.lines@.update(way as int, s1.lines@[way as int])
+                &&& s1.lines@[way as int].valid
+                &&& s1.lines@[way as int].tag == tag
+                &&& s1.lines@[way as int].last_access == new.timestamp
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count
+                &&& s1.miss_count == s0.miss_count + 1
+                &&& s1.associativity == s0.associativity
+                &&& s1.replacement_policy == s0.replacement_policy
+            }),
+        ensures new.mru_tracked(),
+    {
+        reveal(Cache::mru_tracked);
+        Cache::lemma_mru_other_sets(c0, new, index);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        let l0 = s0.mru_order();
+        c0.lemma_unique_tags(index as int);
+        c0.lemma_set_valid(index as int);
+        assert(s0.tracks_mru(c0.timestamp));
+        let filled = s1.lines@[way as int];
+        if exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid {
+            lemma_lru_fill_free(s0.lines@, l0, c0.timestamp, new.timestamp, way as int, tag, filled);
+            assert(crate::set::state_step_mru(s0.lines@.len() as nat, l0, tag) == seq![tag] + l0);
+        } else {
+            assert forall|w: int| 0 <= w < s0.lines@.len() implies (#[trigger] s0.lines@[w]).valid by {
+                if !s0.lines@[w].valid { assert(0 <= w < s0.lines.len() && !s0.lines@[w].valid); }
+            }
+            lemma_mru_fill_victim(s0.lines@, l0, c0.timestamp, new.timestamp, way as int, tag, filled);
+        }
+        lemma_run_push(Policy::MRU, s0.associativity as nat, s0.history@, tag);
+        assert(s1.mru_order() == crate::set::state_step_mru(s0.lines@.len() as nat, l0, tag));
+    }
+
+    /// Goal 2 on the simulator: in a cache running MRU, if the tags looked up in a set form
+    /// a looping scan, the set has missed exactly as often as OPT (Belady) would have.
+    pub proof fn lemma_set_mru_is_opt_on_loop(&self, i: int, n: nat, s: Seq<Set<u64>>)
+        requires
+            self.mru_tracked(),
+            0 <= i < self.sets.len(),
+            self.sets[i].associativity >= 1,
+            crate::paging::is_loop_scan(self.sets[i].history@, n),
+            crate::paging::is_opt_schedule(s, self.sets[i].history@, self.sets[i].associativity as nat),
+        ensures
+            self.sets[i].miss_count == crate::paging::loads(s),
+    {
+        reveal(Cache::mru_tracked);
+        assert(self.sets[i] == self.sets[i]);
+        crate::paging::mru_is_opt_on_loop(self.sets[i].history@, n, self.sets[i].associativity as nat, s);
+    }
+
     /// Goal 3 on the simulator: in a cache running LRU or FIFO, a set with `k` ways has
     /// missed at most `k/(k−h+1)` times as often as any algorithm with `h <= k` slots
     /// (OPT included) would have on the same tags, plus `k`. Multiplied out.
@@ -951,6 +1102,8 @@ impl Cache {
             &&& old(self).lru_tracked() ==> final(self).lru_tracked()
             // with FIFO everywhere, every set stays in step with the abstract FIFO
             &&& old(self).fifo_tracked() ==> final(self).fifo_tracked()
+            // with MRU everywhere, every set stays in step with the abstract MRU
+            &&& old(self).mru_tracked() ==> final(self).mru_tracked()
         }),
     {
         let ghost c0 = *self;
@@ -973,6 +1126,9 @@ impl Cache {
                 }
                 if c0.fifo_tracked() {
                     Cache::lemma_fifo_tracked_hit(&c0, self, index, way, tag);
+                }
+                if c0.mru_tracked() {
+                    Cache::lemma_mru_tracked_hit(&c0, self, index, way, tag);
                 }
             }
             return (index, way, true, HIT_LATENCY);
@@ -1060,6 +1216,11 @@ impl Cache {
                 c0.lemma_set_valid(index as int);
                 Cache::lemma_fifo_tracked_miss(&c0, self, index, way, tag);
             }
+            if c0.mru_tracked() {
+                assert(c2.sets[index as int].replacement_policy == ReplacementPolicy::MRU);
+                assert(c2.sets[index as int].lines@ == s0.lines@);
+                Cache::lemma_mru_tracked_miss(&c0, self, index, way, tag);
+            }
         }
         (index, way, false, cycles)
     }
@@ -1086,6 +1247,8 @@ impl Cache {
             old(self).lru_tracked() ==> final(self).lru_tracked(),
             // with FIFO everywhere, every set stays in step with the abstract FIFO
             old(self).fifo_tracked() ==> final(self).fifo_tracked(),
+            // with MRU everywhere, every set stays in step with the abstract MRU
+            old(self).mru_tracked() ==> final(self).mru_tracked(),
     {
         let (set, way, _hit, cycles) = self.get_line(address);
         let (_, _, offset) = self.decompose_address(address);

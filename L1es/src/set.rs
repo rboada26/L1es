@@ -54,6 +54,7 @@ impl CacheSet {
             }  
             &&& res.tracks_lru(0)
             &&& res.tracks_fifo()
+            &&& res.tracks_mru(0)
             &&& forall|i: int| 0 <= i < res.lines.len() ==> #[trigger] res.lines@[i].new_cache_line(line_size)
             &&& res.lines.len() == associativity as int
             &&& res.valid()
@@ -88,6 +89,7 @@ impl CacheSet {
             lemma_count_valid_none(res.lines@, res.lines.len() as int);
             assert(res.lru_order() =~= Seq::<u64>::empty());
             assert(res.fifo_order() =~= Seq::<u64>::empty());
+            assert(res.mru_order() =~= Seq::<u64>::empty());
             assert forall|i: int| 0 <= i < res.lines.len()
                 implies #[trigger] res.lines[i].data.len() == res.line_size@
             by {
@@ -704,6 +706,126 @@ pub proof fn lemma_lru_fill_victim(lines: Seq<CacheLine>, l: Seq<u64>, now: u64,
             if w1 == v { assert(l.contains(x)); }
             assert(lines2[w1] == lines[w1]);
             assert(l[a - 1] == l[a - 1] && l[b - 1] == l[b - 1]);
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// Refinement: with MRU, a set behaves like the abstract MRU list of `paging.rs`.
+// MRU's list is ordered by recency exactly like LRU's, so the relation is `lru_matches`;
+// only the victim differs.
+// -------------------------------------------------------------------------------------
+
+impl CacheSet {
+    /// The abstract MRU list after this set's lookups so far.
+    pub open spec fn mru_order(&self) -> Seq<u64> {
+        state(Policy::MRU, self.associativity as nat, self.history@, self.history@.len() as int)
+    }
+
+    /// The lines hold exactly the abstract MRU list, most recently used first as ordered by
+    /// `last_access`, and the set's miss counter is the abstract MRU's misses.
+    pub open spec fn tracks_mru(&self, now: u64) -> bool {
+        &&& lru_matches(self.lines@, self.mru_order(), now)
+        &&& self.miss_count == faults(Policy::MRU, self.associativity as nat, self.history@)
+        &&& self.hit_count + self.miss_count == self.history@.len()
+    }
+}
+
+pub open spec fn state_step_mru(k: nat, l: Seq<u64>, x: u64) -> Seq<u64> {
+    crate::paging::step(Policy::MRU, k, l, x)
+}
+
+/// A miss with every way valid, evicting the way `v` with the newest access time:
+/// that way holds the front of the list, which MRU drops.
+#[verifier::rlimit(40)]
+pub proof fn lemma_mru_fill_victim(lines: Seq<CacheLine>, l: Seq<u64>, now: u64, ts: u64, v: int, x: u64, line2: CacheLine)
+    requires
+        lru_matches(lines, l, now),
+        unique_valid_tags(lines),
+        now < ts,
+        0 <= v < lines.len(),
+        forall|w2: int| 0 <= w2 < lines.len() ==> (#[trigger] lines[w2]).valid,
+        forall|w2: int| 0 <= w2 < lines.len() ==> (#[trigger] lines[w2]).last_access <= lines[v].last_access,
+        forall|w2: int| 0 <= w2 < lines.len() ==> !(#[trigger] lines[w2]).is_hit(x),
+        line2.valid,
+        line2.tag == x,
+        line2.last_access == ts,
+    ensures
+        !l.contains(x),
+        state_step_mru(lines.len() as nat, l, x) == seq![x] + l.drop_first(),
+        lru_matches(lines.update(v, line2), seq![x] + l.drop_first(), ts),
+{
+    let lines2 = lines.update(v, line2);
+    let n = l.len() as int;
+    assert(!l.contains(x)) by {
+        if l.contains(x) {
+            let i = choose|i: int| 0 <= i < l.len() && l[i] == x;
+            let w2 = choose|w2: int| #![trigger lines[w2]] 0 <= w2 < lines.len() && lines[w2].valid && lines[w2].tag == l[i];
+            assert(lines[w2].is_hit(x));
+        }
+    }
+    lemma_count_valid_bound(lines, lines.len() as int);
+    lemma_count_valid_update(lines, v, line2, lines.len() as int);
+    assert(n == lines.len());
+    let d = l.drop_first();
+    let l2 = seq![x] + d;
+    // the victim holds the front of the list
+    let tv = lines[v].tag;
+    let iv = choose|i: int| 0 <= i < l.len() && l[i] == tv;
+    assert(iv == 0) by {
+        if iv > 0 {
+            let w0 = choose|w0: int| #![trigger lines[w0]] 0 <= w0 < lines.len() && lines[w0].valid && lines[w0].tag == l[0];
+            assert(lines[w0].last_access > lines[v].last_access) by {
+                assert(l[0] == l[0] && l[iv] == l[iv]);
+            }
+        }
+    }
+    assert forall|j: int| 0 <= j < d.len() implies #[trigger] d[j] == l[j + 1] && d[j] != tv by {}
+    assert forall|a: int, b: int| 0 <= a < l2.len() && 0 <= b < l2.len() && a != b implies l2[a] != l2[b] by {
+        if a > 0 && b > 0 { assert(l2[a] == l[a] && l2[b] == l[b]); }
+        else if a > 0 { assert(l.contains(l2[a])); }
+        else { assert(l.contains(l2[b])); }
+    }
+    assert forall|w2: int| #![trigger lines2[w2]] 0 <= w2 < lines2.len() && lines2[w2].valid
+        implies l2.contains(lines2[w2].tag) && lines2[w2].last_access <= ts
+    by {
+        if w2 == v {
+            assert(l2[0] == x);
+        } else {
+            assert(lines2[w2] == lines[w2]);
+            assert(lines[w2].tag != tv);
+            let j = choose|j: int| 0 <= j < l.len() && l[j] == lines[w2].tag;
+            assert(j != 0);
+            assert(l2[j] == lines[w2].tag);
+        }
+    }
+    assert forall|a: int| #![trigger l2[a]] 0 <= a < l2.len()
+        implies holds_tag(lines2, l2[a])
+    by {
+        if a == 0 {
+            assert(lines2[v].valid && lines2[v].tag == l2[0]);
+        } else {
+            assert(l2[a] == l[a]);
+            let w2 = choose|w2: int| #![trigger lines[w2]] 0 <= w2 < lines.len() && lines[w2].valid && lines[w2].tag == l[a];
+            assert(w2 != v);
+            assert(lines2[w2] == lines[w2]);
+        }
+    }
+    assert forall|a: int, b: int, w1: int, w2: int| #![trigger l2[a], l2[b], lines2[w1], lines2[w2]]
+        0 <= a < b < l2.len() && 0 <= w1 < lines2.len() && 0 <= w2 < lines2.len()
+        && lines2[w1].valid && lines2[w2].valid && lines2[w1].tag == l2[a] && lines2[w2].tag == l2[b]
+        implies lines2[w1].last_access > lines2[w2].last_access
+    by {
+        assert(l2[b] == l[b]);
+        assert(w2 != v);
+        assert(lines2[w2] == lines[w2]);
+        if a == 0 {
+            if w1 != v { assert(lines2[w1] == lines[w1]); assert(lines[w1].is_hit(x)); }
+        } else {
+            assert(l2[a] == l[a]);
+            if w1 == v { assert(l.contains(x)); }
+            assert(lines2[w1] == lines[w1]);
+            assert(l[a] == l[a] && l[b] == l[b]);
         }
     }
 }
