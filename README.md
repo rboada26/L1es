@@ -3,6 +3,122 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=flat&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
+## ✅ Reproducing the verification results
+
+This project checks the simulator with three tools: Verus (proofs), Kani (bounded model
+checking) and AFL++ (fuzzing). The crate lives in the `L1es/` subdirectory, so every
+command below starts from there:
+
+```bash
+git clone https://github.com/rboada26/L1es
+cd L1es/L1es
+cargo test              # sanity check: expect "31 passed"
+```
+
+### 1. Verus (theorem proving), about 1 minute
+
+**Install:**
+1. Download the Verus release `0.2026.11.22.1ce6a59` for your platform from
+   <https://github.com/verus-lang/verus/releases> and put its folder on your `PATH`.
+2. Install the Rust toolchain it needs: `rustup install 1.100.0`.
+3. On macOS, run the release's `macos_allow_gatekeeper.sh` once, so Gatekeeper lets the
+   binaries run.
+
+`Cargo.toml` already pins the matching `vstd`.
+
+**Run:**
+
+```bash
+cargo verus verify
+```
+
+**Expected:** `verification results:: 168 verified, 0 errors`, in about 40 s.
+
+- If it finishes immediately without printing that line, Cargo reused a cached result. Run
+  `touch src/main.rs` and try again.
+- `grep -n "admit()" src/*.rs` prints nothing, so no lemma is assumed.
+  `grep -n "assume_specification" src/*.rs` lists the two trusted standard-library specs.
+
+**Where the theorems are:**
+- [`src/paging.rs`](L1es/src/paging.rs): the paging model, with LRU 2-competitiveness,
+  FIFO = LRU in the worst case, and MRU optimal on looping scans.
+- [`src/cache.rs`](L1es/src/cache.rs): transparency and timing, plus the theorems that
+  connect the simulator to the paging model.
+- [`src/set.rs`](L1es/src/set.rs): LRU, FIFO and MRU victim selection.
+
+[`L1es/docs/verus-report.md`](L1es/docs/verus-report.md) maps each property to its lemma.
+
+### 2. Kani (bounded model checking), slow
+
+**Install:** Kani 0.68.0.
+
+```bash
+cargo install --locked kani-verifier --version 0.68.0
+cargo kani setup
+```
+
+**Run one harness at a time.** The harnesses are in `mod kani_checks` at the end of
+[`src/cache.rs`](L1es/src/cache.rs):
+
+```bash
+cargo kani --harness lru_competitive_h1          # LRU with 2 lines vs any 1-line policy
+cargo kani --harness transparency_direct_mapped  # reads return the written values
+```
+
+**Expected:** `VERIFICATION:- SUCCESSFUL` for each.
+
+- The other harnesses are `lru_competitive_h2`; `transparency_{2way_lru,2way_fifo,2way_random,fully_associative}`;
+  and `preload_{direct_mapped,2way_lru,2way_fifo,2way_random,fully_associative}`.
+- **Runtime warning:** every harness takes a long time. The report's 2–7 hour figures used
+  Bitwuzla with a locally patched Kani. With Kani's default solver, even
+  `lru_competitive_h1` (65M variables) had not finished after 10 minutes on a 16 GiB
+  laptop. The report's Kani section explains why the formulas are so large.
+
+### 3. AFL++ (fuzzing), on the `fuzzing` branch
+
+The harnesses aren't merged into `main` yet:
+
+```bash
+git checkout fuzzing
+cd fuzz
+```
+
+Full instructions are in [`fuzz/README.md`](https://github.com/rboada26/L1es/blob/fuzzing/L1es/fuzz/README.md)
+on that branch. AFL++ was run on Linux (Ubuntu).
+
+**Setup:**
+
+```bash
+cargo install cargo-afl --version 0.15.20 --locked   # must match the afl version in fuzz/Cargo.toml
+cargo afl config --build                             # builds AFL++
+echo core | sudo tee /proc/sys/kernel/core_pattern   # Linux: otherwise crashes show up as timeouts (resets on reboot)
+cargo afl build
+```
+
+**Quick check: replay the two bugs the fuzzer found.** Each command should panic:
+
+```bash
+AFL_FUZZER_LOOPCOUNT=1 target/debug/transparency < findings/F1-preload-overflow.bin   # F1: preload address overflow
+AFL_FUZZER_LOOPCOUNT=1 target/debug/fifo         < findings/F2-fifo-after-flush.bin   # F2: FIFO evicts the wrong line after a flush
+```
+
+**Fuzz a harness for 5 minutes.** The harnesses are `transparency`, `lru`, `fifo`, `mru`,
+`competitive`, `mru_scan` and `smoke`:
+
+```bash
+mkdir -p out
+AFL_SKIP_CPUFREQ=1 cargo afl fuzz -V 300 -i seeds/lru -o out/lru target/debug/lru
+```
+
+**Expected:**
+- `lru`, `mru`, `competitive`, `mru_scan` and `smoke` report no crashes.
+- `fifo` finds F2 within seconds.
+- `transparency` finds only F1.
+
+Campaign results are in `fuzz/REPORT.md` on the branch.
+
+---
+
 A comprehensive cache simulator and timing-based side-channel attack demonstration tool designed for security research, education, and microarchitectural analysis.
 
 ## 🌟 Features
