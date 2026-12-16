@@ -11,7 +11,7 @@ use crate::cache::HIT_LATENCY;
 #[cfg(verus_keep_ghost)]
 use vstd::set_lib::{lemma_len_subset, lemma_len_union};
 #[cfg(verus_keep_ghost)]
-use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse, lemma_mod_bound};
+use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_fundamental_div_mod_converse, lemma_mod_bound, lemma_small_mod};
 
 verus! {
 
@@ -175,12 +175,25 @@ pub open spec fn file_scan(base: Page, n: nat, len: nat) -> Seq<Page> {
 
 /// Running a policy is a schedule of capacity `k` whose cost is the policy's misses,
 /// so every bound "against all schedules" covers OPT too.
+/// (Needs `k >= 1`: with no slots the request can't be cached, which `is_schedule` demands.)
 pub proof fn policy_is_schedule(p: Policy, k: nat, reqs: Seq<Page>)
+    requires k >= 1,
     ensures
         is_schedule(policy_schedule(p, k, reqs), reqs, k),
         loads(policy_schedule(p, k, reqs)) == faults(p, k, reqs),
 {
-    admit();
+    let s = policy_schedule(p, k, reqs);
+    assert(s[0] =~= Set::<Page>::empty());
+    assert forall|t: int| #![trigger s[t]] 0 <= t < s.len() implies s[t].len() <= k by {
+        lemma_state_inv(p, k, reqs, t);
+        state(p, k, reqs, t).unique_seq_to_set();
+    }
+    assert forall|t: int| 0 <= t < reqs.len() implies #[trigger] s[t + 1].contains(reqs[t]) by {
+        lemma_state_inv(p, k, reqs, t);
+        lemma_step(p, k, state(p, k, reqs, t), reqs[t]);
+        assert(state(p, k, reqs, t + 1) == step(p, k, state(p, k, reqs, t), reqs[t]));
+    }
+    lemma_policy_loads(p, k, reqs, reqs.len() as int);
 }
 
 pub proof fn lru_conservative(k: nat)
@@ -314,7 +327,7 @@ pub proof fn belady_cost_unique(reqs: Seq<Page>, k: nat, s1: Seq<Set<Page>>, s2:
     ensures
         loads(s1) == loads(s2),
 {
-    admit();
+    lemma_belady_loads(reqs, k, s1, s2, reqs.len() as int);
 }
 
 /// On a looping scan, MRU's choice (evict the page just used) is always one Belady allows.
@@ -325,7 +338,26 @@ pub proof fn mru_follows_belady(reqs: Seq<Page>, n: nat, k: nat)
     ensures
         is_opt_schedule(policy_schedule(Policy::MRU, k, reqs), reqs, k),
 {
-    admit();
+    let s = policy_schedule(Policy::MRU, k, reqs);
+    policy_is_schedule(Policy::MRU, k, reqs);
+    assert forall|t: int| 0 <= t < reqs.len() implies #[trigger] belady_step(reqs, k, t, s[t], s[t + 1]) by {
+        let c = state(Policy::MRU, k, reqs, t);
+        let x = reqs[t];
+        lemma_state_inv(Policy::MRU, k, reqs, t);
+        lemma_step(Policy::MRU, k, c, x);
+        c.unique_seq_to_set();
+        assert(s[t] == c.to_set());
+        assert(s[t + 1] == step(Policy::MRU, k, c, x).to_set());
+        if !c.contains(x) && c.len() >= k {
+            // MRU evicts the page just requested, whose next use is a whole loop away
+            let y = c[0];
+            assert(y == reqs[t - 1]);
+            assert forall|z: Page| s[t].contains(z)
+                implies next_use(reqs, t + 1, z) <= next_use(reqs, t + 1, y)
+            by { lemma_loop_victim(reqs, n, t, z); }
+            assert(s[t + 1] == s[t].remove(y).insert(x));
+        }
+    }
 }
 
 /// So on a looping scan, OPT's cost is exactly MRU's misses.
@@ -337,7 +369,9 @@ pub proof fn mru_is_opt_on_loop(reqs: Seq<Page>, n: nat, k: nat, s: Seq<Set<Page
     ensures
         loads(s) == faults(Policy::MRU, k, reqs),
 {
-    admit();
+    mru_follows_belady(reqs, n, k);
+    belady_cost_unique(reqs, k, s, policy_schedule(Policy::MRU, k, reqs));
+    policy_is_schedule(Policy::MRU, k, reqs);
 }
 
 /// The file case: scanning `n` contiguous lines in a loop.
@@ -350,7 +384,8 @@ pub proof fn mru_is_opt_on_file_scan(base: Page, n: nat, len: nat, k: nat, s: Se
     ensures
         loads(s) == faults(Policy::MRU, k, file_scan(base, n, len)),
 {
-    admit();
+    lemma_file_scan_loop(base, n, len);
+    mru_is_opt_on_loop(file_scan(base, n, len), n, k, s);
 }
 
 // ---- Goal 3: FIFO's worst case is exactly LRU's ----------------------------------------
@@ -1058,6 +1093,419 @@ proof fn lemma_cyclic_loads(k: nat, n: nat, t: int)
             assert(d.subset_of(Set::<Page>::empty().insert(h)));
             lemma_len_subset(d, Set::<Page>::empty().insert(h));
         }
+    }
+}
+
+// ---- one step of a policy, as a set ---------------------------------------------------
+
+/// The page a full cache evicts on a miss: the front (most recent) for MRU, the back
+/// (least recently used, or oldest) for LRU and FIFO.
+pub open spec fn victim(p: Policy, c: Seq<Page>) -> Page {
+    match p { Policy::MRU => c[0], _ => c[c.len() - 1] }
+}
+
+/// One step keeps the list duplicate-free and within `k`, caches the request (at the
+/// front, except on a FIFO hit), and changes the cached set only on a miss.
+proof fn lemma_step(p: Policy, k: nat, c: Seq<Page>, x: Page)
+    requires k >= 1, c.no_duplicates(), c.len() <= k,
+    ensures ({
+        let c2 = step(p, k, c, x);
+        &&& c2.no_duplicates()
+        &&& 1 <= c2.len() <= k
+        &&& c2.contains(x)
+        &&& p != Policy::FIFO ==> c2[0] == x
+        &&& c.contains(x) ==> c2.to_set() == c.to_set()
+        &&& !c.contains(x) && c.len() < k ==> c2.to_set() == c.to_set().insert(x)
+        &&& !c.contains(x) && c.len() >= k ==> {
+                &&& c.len() == k
+                &&& c.contains(victim(p, c))
+                &&& c2.to_set() == c.to_set().remove(victim(p, c)).insert(x)
+            }
+    }),
+{
+    let c2 = step(p, k, c, x);
+    if c.contains(x) {
+        if p != Policy::FIFO {
+            c.index_of_first_ensures(x);
+            let i = match c.index_of_first(x) { Some(i) => i, None => -1 };
+            let r = c.remove(i);
+            c.remove_ensures(i);
+            assert(c2 == seq![x] + r);
+            // r[j] is c[j] before i and c[j + 1] after: never x, and no repeats
+            assert forall|j: int| 0 <= j < r.len() implies #[trigger] r[j] != x by {
+                if j < i { assert(r[j] == c[j]); } else { assert(r[j] == c[j + 1]); }
+            }
+            assert forall|a: int, b: int| 0 <= a < c2.len() && 0 <= b < c2.len() && a != b
+                implies c2[a] != c2[b]
+            by {
+                if a > 0 && b > 0 {
+                    let ga = if a - 1 < i { a - 1 } else { a };
+                    let gb = if b - 1 < i { b - 1 } else { b };
+                    assert(r[a - 1] == c[ga] && r[b - 1] == c[gb]);
+                } else if a > 0 {
+                    assert(r[a - 1] != x);
+                } else {
+                    assert(r[b - 1] != x);
+                }
+            }
+            assert forall|z: Page| c2.contains(z) <==> c.contains(z) by {
+                if c2.contains(z) {
+                    let a = choose|a: int| 0 <= a < c2.len() && c2[a] == z;
+                    if a > 0 {
+                        if a - 1 < i { assert(c[a - 1] == z); } else { assert(c[a] == z); }
+                    }
+                }
+                if c.contains(z) {
+                    let m = choose|m: int| 0 <= m < c.len() && c[m] == z;
+                    if m < i { assert(c2[m + 1] == z); }
+                    else if m > i { assert(c2[m] == z); }
+                    else { assert(c2[0] == z); }
+                }
+            }
+            assert(c2.to_set() =~= c.to_set());
+        }
+        assert(c2.contains(x)) by {
+            if p != Policy::FIFO { assert(c2[0] == x); }
+        }
+    } else if c.len() < k {
+        assert(c2 == seq![x] + c);
+        assert(c2[0] == x);
+        assert forall|a: int, b: int| 0 <= a < c2.len() && 0 <= b < c2.len() && a != b
+            implies c2[a] != c2[b]
+        by {
+            if a == 0 { assert(c[b - 1] != x); }
+            else if b == 0 { assert(c[a - 1] != x); }
+            else { assert(c2[a] == c[a - 1] && c2[b] == c[b - 1]); }
+        }
+        assert forall|z: Page| c2.contains(z) <==> (c.contains(z) || z == x) by {
+            if c2.contains(z) {
+                let a = choose|a: int| 0 <= a < c2.len() && c2[a] == z;
+                if a > 0 { assert(c[a - 1] == z); }
+            }
+            if c.contains(z) {
+                let m = choose|m: int| 0 <= m < c.len() && c[m] == z;
+                assert(c2[m + 1] == z);
+            }
+        }
+        assert(c2.to_set() =~= c.to_set().insert(x));
+    } else {
+        let v = victim(p, c);
+        let r = match p { Policy::MRU => c.drop_first(), _ => c.drop_last() };
+        let off: int = match p { Policy::MRU => 1, _ => 0 };
+        assert(c2 == seq![x] + r);
+        assert(c2[0] == x);
+        assert(c.contains(v)) by {
+            match p { Policy::MRU => { assert(c[0] == v); }, _ => { assert(c[c.len() - 1] == v); } }
+        }
+        // r[j] == c[j + off], and r is c without v
+        assert forall|j: int| 0 <= j < r.len() implies #[trigger] r[j] == c[j + off] by {}
+        assert forall|a: int, b: int| 0 <= a < c2.len() && 0 <= b < c2.len() && a != b
+            implies c2[a] != c2[b]
+        by {
+            if a == 0 { assert(r[b - 1] == c[b - 1 + off]); }
+            else if b == 0 { assert(r[a - 1] == c[a - 1 + off]); }
+            else { assert(r[a - 1] == c[a - 1 + off] && r[b - 1] == c[b - 1 + off]); }
+        }
+        assert forall|z: Page| c2.contains(z) <==> ((c.contains(z) && z != v) || z == x) by {
+            if c2.contains(z) {
+                let a = choose|a: int| 0 <= a < c2.len() && c2[a] == z;
+                if a > 0 {
+                    assert(r[a - 1] == c[a - 1 + off]);
+                    match p {
+                        Policy::MRU => { assert(c[0] == v); },
+                        _ => { assert(c[c.len() - 1] == v); },
+                    }
+                }
+            }
+            if c.contains(z) && z != v {
+                let m = choose|m: int| 0 <= m < c.len() && c[m] == z;
+                match p {
+                    Policy::MRU => { assert(m != 0); assert(c2[m] == r[m - 1]); },
+                    _ => { assert(m != c.len() - 1); assert(c2[m + 1] == r[m]); },
+                }
+            }
+        }
+        assert(c2.to_set() =~= c.to_set().remove(v).insert(x));
+    }
+}
+
+/// A policy's list is duplicate-free, within `k`, holds only pages already requested, and
+/// (for LRU and MRU) starts with the last request.
+proof fn lemma_state_inv(p: Policy, k: nat, reqs: Seq<Page>, t: int)
+    requires k >= 1, 0 <= t <= reqs.len(),
+    ensures
+        state(p, k, reqs, t).no_duplicates(),
+        state(p, k, reqs, t).len() <= k,
+        state(p, k, reqs, t).to_set().subset_of(reqs.subrange(0, t).to_set()),
+        t == 0 ==> state(p, k, reqs, t).len() == 0,
+        t >= 1 ==> state(p, k, reqs, t).len() >= 1,
+        t >= 1 && p != Policy::FIFO ==> state(p, k, reqs, t)[0] == reqs[t - 1],
+    decreases t,
+{
+    if t > 0 {
+        lemma_state_inv(p, k, reqs, t - 1);
+        let c = state(p, k, reqs, t - 1);
+        let x = reqs[t - 1];
+        lemma_step(p, k, c, x);
+        lemma_distinct_step(reqs, 0, t - 1);
+        let c2 = state(p, k, reqs, t);
+        assert(c2 == step(p, k, c, x));
+        assert forall|z: Page| c2.to_set().contains(z) implies reqs.subrange(0, t).to_set().contains(z) by {
+            assert(c.to_set().insert(x).contains(z));
+        }
+    } else {
+        assert(state(p, k, reqs, t).to_set() =~= Set::<Page>::empty());
+    }
+}
+
+/// Pages a policy loads (its schedule's cost) over the first `t` requests are its misses.
+proof fn lemma_policy_loads(p: Policy, k: nat, reqs: Seq<Page>, t: int)
+    requires k >= 1, 0 <= t <= reqs.len(),
+    ensures loads_in(policy_schedule(p, k, reqs), 0, t) == faults_in(p, k, reqs, 0, t),
+    decreases t,
+{
+    if t > 0 {
+        lemma_policy_loads(p, k, reqs, t - 1);
+        let s = policy_schedule(p, k, reqs);
+        let c = state(p, k, reqs, t - 1);
+        let x = reqs[t - 1];
+        lemma_state_inv(p, k, reqs, t - 1);
+        lemma_step(p, k, c, x);
+        assert(s[t] == step(p, k, c, x).to_set());
+        assert(s[t - 1] == c.to_set());
+        if c.contains(x) {
+            assert(s[t].difference(s[t - 1]) =~= Set::<Page>::empty());
+        } else {
+            assert(s[t].difference(s[t - 1]) =~= Set::<Page>::empty().insert(x));
+        }
+    }
+}
+
+// ---- next uses --------------------------------------------------------------------------
+
+proof fn lemma_next_use(reqs: Seq<Page>, t: int, x: Page)
+    requires 0 <= t <= reqs.len(),
+    ensures
+        t <= next_use(reqs, t, x) <= reqs.len(),
+        next_use(reqs, t, x) < reqs.len() ==> reqs[next_use(reqs, t, x)] == x,
+        forall|m: int| t <= m < next_use(reqs, t, x) ==> #[trigger] reqs[m] != x,
+    decreases reqs.len() - t,
+{
+    if t < reqs.len() && reqs[t] != x { lemma_next_use(reqs, t + 1, x); }
+}
+
+/// A page live after request `t` was live before it.
+proof fn lemma_next_use_step(reqs: Seq<Page>, t: int, z: Page)
+    requires 0 <= t < reqs.len(),
+    ensures next_use(reqs, t, z) <= next_use(reqs, t + 1, z),
+{
+    lemma_next_use(reqs, t + 1, z);
+}
+
+// ---- all Belady runs cost the same ------------------------------------------------------
+
+/// Same size, and the same pages among those requested again from `t` on.
+pub open spec fn agree_live(reqs: Seq<Page>, t: int, a: Set<Page>, b: Set<Page>) -> bool {
+    &&& a.len() == b.len()
+    &&& forall|z: Page| #![trigger a.contains(z)] #![trigger b.contains(z)]
+            next_use(reqs, t, z) < reqs.len() ==> (a.contains(z) <==> b.contains(z))
+}
+
+/// A Belady step loads one page on a miss and none on a hit.
+proof fn lemma_belady_load(reqs: Seq<Page>, k: nat, s: Seq<Set<Page>>, t: int)
+    requires is_opt_schedule(s, reqs, k), 0 <= t < reqs.len(),
+    ensures s[t + 1].difference(s[t]).len() == if s[t].contains(reqs[t]) { 0nat } else { 1nat },
+{
+    assert(belady_step(reqs, k, t, s[t], s[t + 1]));
+    let x = reqs[t];
+    if s[t].contains(x) {
+        assert(s[t + 1].difference(s[t]) =~= Set::<Page>::empty());
+    } else if s[t].len() < k {
+        assert(s[t + 1].difference(s[t]) =~= Set::<Page>::empty().insert(x));
+    } else {
+        let y = choose|y: Page| #![trigger s[t].remove(y)]
+            s[t].contains(y)
+            && (forall|z: Page| s[t].contains(z) ==> next_use(reqs, t + 1, z) <= next_use(reqs, t + 1, y))
+            && s[t + 1] == s[t].remove(y).insert(x);
+        assert(s[t + 1].difference(s[t]) =~= Set::<Page>::empty().insert(x));
+    }
+}
+
+/// Two caches that agree on live pages pick the same Belady victim when one of them
+/// picks a live page: a live farthest page has a unique next use, so it is unique.
+proof fn lemma_belady_victims(reqs: Seq<Page>, t: int, a: Set<Page>, b: Set<Page>, ya: Page, yb: Page)
+    requires
+        0 <= t < reqs.len(),
+        agree_live(reqs, t, a, b),
+        a.contains(ya),
+        b.contains(yb),
+        forall|z: Page| a.contains(z) ==> next_use(reqs, t + 1, z) <= next_use(reqs, t + 1, ya),
+        forall|z: Page| b.contains(z) ==> next_use(reqs, t + 1, z) <= next_use(reqs, t + 1, yb),
+        next_use(reqs, t + 1, ya) < reqs.len(),
+    ensures ya == yb,
+{
+    lemma_next_use(reqs, t + 1, ya);
+    lemma_next_use(reqs, t + 1, yb);
+    if !a.contains(yb) {
+        // every page of `a` is live (its next use is at most ya's), so it is in `b`,
+        // and `b` also holds yb: `b` would be bigger than `a`
+        assert forall|z: Page| a.contains(z) implies b.remove(yb).contains(z) by {
+            lemma_next_use_step(reqs, t, z);
+        }
+        lemma_len_subset(a, b.remove(yb));
+    }
+    lemma_next_use_step(reqs, t, ya);
+    assert(b.contains(ya));
+}
+
+proof fn lemma_belady_agree(reqs: Seq<Page>, k: nat, s1: Seq<Set<Page>>, s2: Seq<Set<Page>>, t: int)
+    requires
+        is_opt_schedule(s1, reqs, k),
+        is_opt_schedule(s2, reqs, k),
+        0 <= t <= reqs.len(),
+    ensures agree_live(reqs, t, s1[t], s2[t]),
+    decreases t,
+{
+    if t > 0 {
+        let u = t - 1;
+        lemma_belady_agree(reqs, k, s1, s2, u);
+        let x = reqs[u];
+        let a = s1[u];
+        let b = s2[u];
+        let a2 = s1[u + 1];
+        let b2 = s2[u + 1];
+        assert(belady_step(reqs, k, u, a, a2));
+        assert(belady_step(reqs, k, u, b, b2));
+        assert(next_use(reqs, u, x) == u);
+        assert(a.contains(x) <==> b.contains(x));
+        if a.contains(x) {
+            assert forall|z: Page| #![trigger a2.contains(z)] #![trigger b2.contains(z)]
+                next_use(reqs, t, z) < reqs.len() implies (a2.contains(z) <==> b2.contains(z))
+            by { lemma_next_use_step(reqs, u, z); }
+        } else if a.len() < k {
+            assert forall|z: Page| #![trigger a2.contains(z)] #![trigger b2.contains(z)]
+                next_use(reqs, t, z) < reqs.len() implies (a2.contains(z) <==> b2.contains(z))
+            by { lemma_next_use_step(reqs, u, z); }
+        } else {
+            let ya = choose|y: Page| #![trigger a.remove(y)]
+                a.contains(y)
+                && (forall|z: Page| a.contains(z) ==> next_use(reqs, u + 1, z) <= next_use(reqs, u + 1, y))
+                && a2 == a.remove(y).insert(x);
+            let yb = choose|y: Page| #![trigger b.remove(y)]
+                b.contains(y)
+                && (forall|z: Page| b.contains(z) ==> next_use(reqs, u + 1, z) <= next_use(reqs, u + 1, y))
+                && b2 == b.remove(y).insert(x);
+            assert forall|z: Page| #![trigger a2.contains(z)] #![trigger b2.contains(z)]
+                next_use(reqs, t, z) < reqs.len() implies (a2.contains(z) <==> b2.contains(z))
+            by {
+                lemma_next_use_step(reqs, u, z);
+                if z != x && a.contains(z) {
+                    if z == ya {
+                        lemma_belady_victims(reqs, u, a, b, ya, yb);
+                    }
+                    if z == yb {
+                        assert(agree_live(reqs, u, b, a));
+                        lemma_belady_victims(reqs, u, b, a, yb, ya);
+                    }
+                }
+            }
+        }
+    } else {
+        assert(s1[0] == s2[0]);
+    }
+}
+
+proof fn lemma_belady_loads(reqs: Seq<Page>, k: nat, s1: Seq<Set<Page>>, s2: Seq<Set<Page>>, m: int)
+    requires
+        is_opt_schedule(s1, reqs, k),
+        is_opt_schedule(s2, reqs, k),
+        0 <= m <= reqs.len(),
+    ensures loads_in(s1, 0, m) == loads_in(s2, 0, m),
+    decreases m,
+{
+    if m > 0 {
+        lemma_belady_loads(reqs, k, s1, s2, m - 1);
+        lemma_belady_agree(reqs, k, s1, s2, m - 1);
+        assert(next_use(reqs, m - 1, reqs[m - 1]) == m - 1);
+        lemma_belady_load(reqs, k, s1, m - 1);
+        lemma_belady_load(reqs, k, s2, m - 1);
+    }
+}
+
+// ---- looping scans ----------------------------------------------------------------------
+
+/// Requests less than a loop apart are different pages.
+proof fn lemma_loop_distinct(reqs: Seq<Page>, n: nat, i: int, j: int)
+    requires is_loop_scan(reqs, n), 0 <= i < j < reqs.len(), j - i < n,
+    ensures reqs[i] != reqs[j],
+    decreases i,
+{
+    if i >= n {
+        assert(reqs[i] == reqs[i - n]);
+        assert(reqs[j] == reqs[j - n]);
+        lemma_loop_distinct(reqs, n, i - n, j - n);
+    } else if j >= n {
+        assert(reqs[j] == reqs[j - n]);
+        assert(reqs[j - n] != reqs[i]);
+    }
+}
+
+/// A page requested before `t` comes back within the next loop, if the sequence lasts that long.
+proof fn lemma_loop_shift(reqs: Seq<Page>, n: nat, u: int, t: int) -> (j: int)
+    requires is_loop_scan(reqs, n), 0 <= u < t, t + n <= reqs.len(),
+    ensures t <= j < t + n, reqs[j] == reqs[u],
+    decreases t - u,
+{
+    assert(reqs[u + n] == reqs[u + n - n]);
+    if u + n >= t { u + n } else { lemma_loop_shift(reqs, n, u + n, t) }
+}
+
+/// On a loop, the page just requested (`reqs[t - 1]`) is next used no sooner than any other
+/// page requested so far: it comes back only a whole loop later.
+proof fn lemma_loop_victim(reqs: Seq<Page>, n: nat, t: int, z: Page)
+    requires
+        is_loop_scan(reqs, n),
+        1 <= t < reqs.len(),
+        reqs.subrange(0, t).to_set().contains(z),
+        z != reqs[t],
+    ensures next_use(reqs, t + 1, z) <= next_use(reqs, t + 1, reqs[t - 1]),
+{
+    let p = reqs[t - 1];
+    let len = reqs.len() as int;
+    lemma_next_use(reqs, t + 1, p);
+    lemma_next_use(reqs, t + 1, z);
+    if z != p {
+        let np = next_use(reqs, t + 1, p);
+        let bound = if t - 1 + n < len { t - 1 + n } else { len };
+        if np < bound { lemma_loop_distinct(reqs, n, t - 1, np); }
+        if t - 1 + n < len {
+            let u = lemma_window_index(reqs, 0, t, z);
+            let j = lemma_loop_shift(reqs, n, u, t);
+            assert(reqs[t - 1 + n] == reqs[t - 1 + n - n]);
+            if next_use(reqs, t + 1, z) > j { assert(reqs[j] != z); }
+        }
+    }
+}
+
+/// A file of `n` contiguous lines read in a loop is a looping scan.
+proof fn lemma_file_scan_loop(base: Page, n: nat, len: nat)
+    requires n >= 1, base + n <= Page::MAX + 1,
+    ensures is_loop_scan(file_scan(base, n, len), n),
+{
+    let r = file_scan(base, n, len);
+    assert forall|i: int, j: int| 0 <= i < j < n && j < r.len() implies r[i] != r[j] by {
+        lemma_small_mod(i as nat, n);
+        lemma_small_mod(j as nat, n);
+    }
+    assert forall|t: int| n <= t < r.len() implies #[trigger] r[t] == r[t - n] by {
+        let m = n as int;
+        lemma_fundamental_div_mod(t - m, m);
+        lemma_mod_bound(t - m, m);
+        let q = (t - m) / m;
+        assert(t == (q + 1) * m + (t - m) % m) by (nonlinear_arith)
+            requires t - m == m * q + (t - m) % m;
+        lemma_fundamental_div_mod_converse(t, m, q + 1, (t - m) % m);
+        lemma_mod_bound(t, m);
     }
 }
 

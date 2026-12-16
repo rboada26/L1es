@@ -5,11 +5,15 @@ use crate::set::CacheSet;
 use crate::line::CacheLine;
 use crate::cache_config::{CacheConfig, CacheType, ReplacementPolicy};
 #[cfg(verus_keep_ghost)]
-use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim, lemma_fifo_contains, lemma_fifo_matches_frame, lemma_fifo_fill};
+use crate::set::{lru_matches, unique_valid_tags, lemma_lru_matches_frame, lemma_lru_hit, lemma_lru_fill_free, lemma_lru_fill_victim, lemma_fifo_contains, lemma_fifo_matches_frame, lemma_fifo_fill, lemma_mru_fill_victim};
 use crate::paging::Policy;
 #[cfg(verus_keep_ghost)]
 use crate::paging::lemma_run_push;
 use crate::memory::Memory;
+
+// Under Kani, the sets live in a fixed-size array instead of on the heap; see fixed_vec.rs.
+#[cfg(kani)]
+type Vec<T> = crate::fixed_vec::FixedVec<T, { crate::fixed_vec::MAX_SETS }>;
 
 
 verus! {
@@ -453,9 +457,11 @@ impl Cache {
         ensures
             self.lru_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::LRU,
             self.fifo_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::FIFO,
+            self.mru_tracked() ==> self.sets[i].replacement_policy == ReplacementPolicy::MRU,
     {
         reveal(Cache::lru_tracked);
         reveal(Cache::fifo_tracked);
+        reveal(Cache::mru_tracked);
         assert(self.sets[i] == self.sets[i]);
     }
 
@@ -705,6 +711,155 @@ impl Cache {
         }
     }
 
+    // ---------------------------------------------------------------------------------
+    // Refinement: with MRU, each set runs the abstract MRU of `paging.rs` on its tags
+    // ---------------------------------------------------------------------------------
+
+    /// Every set uses MRU and is in step with the abstract MRU list over its history
+    /// (`CacheSet::tracks_mru`), with no access time later than the clock.
+    #[verifier::opaque]
+    pub open spec fn mru_tracked(&self) -> bool {
+        forall|i: int| #![trigger self.sets[i]] 0 <= i < self.sets.len() ==> {
+            &&& self.sets[i].replacement_policy == ReplacementPolicy::MRU
+            &&& self.sets[i].tracks_mru(self.timestamp)
+        }
+    }
+
+    /// Sets other than `index` are untouched and the clock only moved forward.
+    proof fn lemma_mru_other_sets(c0: &Cache, new: &Cache, index: usize)
+        requires
+            c0.mru_tracked(),
+            c0.timestamp <= new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+        ensures
+            forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() && j != index ==> {
+                &&& new.sets[j].replacement_policy == ReplacementPolicy::MRU
+                &&& new.sets[j].tracks_mru(new.timestamp)
+            },
+    {
+        reveal(Cache::mru_tracked);
+        assert forall|j: int| #![trigger new.sets[j]] 0 <= j < new.sets.len() && j != index implies {
+            &&& new.sets[j].replacement_policy == ReplacementPolicy::MRU
+            &&& new.sets[j].tracks_mru(new.timestamp)
+        } by {
+            assert(c0.sets[j] == new.sets[j]);
+            let l = c0.sets[j].lines@;
+            lemma_lru_matches_frame(l, l, c0.sets[j].mru_order(), c0.timestamp, new.timestamp);
+        }
+    }
+
+    /// A hit in set `index`: MRU, like LRU, moves the tag to the front.
+    proof fn lemma_mru_tracked_hit(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.valid(),
+            c0.mru_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            c0.timestamp < new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            c0.sets[index as int].lines@[way as int].is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                &&& s1.lines@ == s0.lines@.update(way as int, CacheLine {
+                        last_access: new.timestamp,
+                        access_count: (s0.lines@[way as int].access_count + 1) as u64,
+                        ..s0.lines@[way as int]
+                    })
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count + 1
+                &&& s1.miss_count == s0.miss_count
+                &&& s1.associativity == s0.associativity
+                &&& s1.replacement_policy == s0.replacement_policy
+            }),
+        ensures new.mru_tracked(),
+    {
+        reveal(Cache::mru_tracked);
+        Cache::lemma_mru_other_sets(c0, new, index);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        assert(s0.tracks_mru(c0.timestamp));
+        c0.lemma_unique_tags(index as int);
+        c0.lemma_set_valid(index as int);
+        lemma_lru_hit(s0.lines@, s0.mru_order(), c0.timestamp, new.timestamp, way as int, s1.lines@[way as int]);
+        lemma_run_push(Policy::MRU, s0.associativity as nat, s0.history@, tag);
+        assert(s1.mru_order() == crate::set::state_step_lru(s0.lines@.len() as nat, s0.mru_order(), tag));
+    }
+
+    /// A miss in set `index`, filled into a free way if there was one, otherwise the most
+    /// recently used: the set still tracks MRU, and the abstract MRU missed too.
+    proof fn lemma_mru_tracked_miss(c0: &Cache, new: &Cache, index: usize, way: usize, tag: u64)
+        requires
+            c0.valid(),
+            c0.mru_tracked(),
+            index < c0.sets.len(),
+            way < c0.sets[index as int].lines.len(),
+            c0.timestamp < new.timestamp,
+            new.sets.len() == c0.sets.len(),
+            forall|j: int| 0 <= j < c0.sets.len() && j != index ==> #[trigger] new.sets[j] == c0.sets[j],
+            forall|w: int| 0 <= w < c0.sets[index as int].lines.len()
+                ==> !(#[trigger] c0.sets[index as int].lines@[w]).is_hit(tag),
+            ({
+                let s0 = c0.sets[index as int];
+                let s1 = new.sets[index as int];
+                &&& (exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid)
+                        ==> !s0.lines@[way as int].valid
+                &&& !(exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid)
+                        ==> forall|w: int| 0 <= w < s0.lines.len()
+                            ==> (#[trigger] s0.lines@[w]).last_access <= s0.lines@[way as int].last_access
+                &&& s1.lines@ == s0.lines@.update(way as int, s1.lines@[way as int])
+                &&& s1.lines@[way as int].valid
+                &&& s1.lines@[way as int].tag == tag
+                &&& s1.lines@[way as int].last_access == new.timestamp
+                &&& s1.history@ == s0.history@.push(tag)
+                &&& s1.hit_count == s0.hit_count
+                &&& s1.miss_count == s0.miss_count + 1
+                &&& s1.associativity == s0.associativity
+                &&& s1.replacement_policy == s0.replacement_policy
+            }),
+        ensures new.mru_tracked(),
+    {
+        reveal(Cache::mru_tracked);
+        Cache::lemma_mru_other_sets(c0, new, index);
+        let s0 = c0.sets[index as int];
+        let s1 = new.sets[index as int];
+        let l0 = s0.mru_order();
+        c0.lemma_unique_tags(index as int);
+        c0.lemma_set_valid(index as int);
+        assert(s0.tracks_mru(c0.timestamp));
+        let filled = s1.lines@[way as int];
+        if exists|w: int| 0 <= w < s0.lines.len() && !(#[trigger] s0.lines@[w]).valid {
+            lemma_lru_fill_free(s0.lines@, l0, c0.timestamp, new.timestamp, way as int, tag, filled);
+            assert(crate::set::state_step_mru(s0.lines@.len() as nat, l0, tag) == seq![tag] + l0);
+        } else {
+            assert forall|w: int| 0 <= w < s0.lines@.len() implies (#[trigger] s0.lines@[w]).valid by {
+                if !s0.lines@[w].valid { assert(0 <= w < s0.lines.len() && !s0.lines@[w].valid); }
+            }
+            lemma_mru_fill_victim(s0.lines@, l0, c0.timestamp, new.timestamp, way as int, tag, filled);
+        }
+        lemma_run_push(Policy::MRU, s0.associativity as nat, s0.history@, tag);
+        assert(s1.mru_order() == crate::set::state_step_mru(s0.lines@.len() as nat, l0, tag));
+    }
+
+    /// Goal 2 on the simulator: in a cache running MRU, if the tags looked up in a set form
+    /// a looping scan, the set has missed exactly as often as OPT (Belady) would have.
+    pub proof fn lemma_set_mru_is_opt_on_loop(&self, i: int, n: nat, s: Seq<Set<u64>>)
+        requires
+            self.mru_tracked(),
+            0 <= i < self.sets.len(),
+            self.sets[i].associativity >= 1,
+            crate::paging::is_loop_scan(self.sets[i].history@, n),
+            crate::paging::is_opt_schedule(s, self.sets[i].history@, self.sets[i].associativity as nat),
+        ensures
+            self.sets[i].miss_count == crate::paging::loads(s),
+    {
+        reveal(Cache::mru_tracked);
+        assert(self.sets[i] == self.sets[i]);
+        crate::paging::mru_is_opt_on_loop(self.sets[i].history@, n, self.sets[i].associativity as nat, s);
+    }
+
     /// Goal 3 on the simulator: in a cache running LRU or FIFO, a set with `k` ways has
     /// missed at most `k/(k−h+1)` times as often as any algorithm with `h <= k` slots
     /// (OPT included) would have on the same tags, plus `k`. Multiplied out.
@@ -947,6 +1102,8 @@ impl Cache {
             &&& old(self).lru_tracked() ==> final(self).lru_tracked()
             // with FIFO everywhere, every set stays in step with the abstract FIFO
             &&& old(self).fifo_tracked() ==> final(self).fifo_tracked()
+            // with MRU everywhere, every set stays in step with the abstract MRU
+            &&& old(self).mru_tracked() ==> final(self).mru_tracked()
         }),
     {
         let ghost c0 = *self;
@@ -969,6 +1126,9 @@ impl Cache {
                 }
                 if c0.fifo_tracked() {
                     Cache::lemma_fifo_tracked_hit(&c0, self, index, way, tag);
+                }
+                if c0.mru_tracked() {
+                    Cache::lemma_mru_tracked_hit(&c0, self, index, way, tag);
                 }
             }
             return (index, way, true, HIT_LATENCY);
@@ -1056,6 +1216,11 @@ impl Cache {
                 c0.lemma_set_valid(index as int);
                 Cache::lemma_fifo_tracked_miss(&c0, self, index, way, tag);
             }
+            if c0.mru_tracked() {
+                assert(c2.sets[index as int].replacement_policy == ReplacementPolicy::MRU);
+                assert(c2.sets[index as int].lines@ == s0.lines@);
+                Cache::lemma_mru_tracked_miss(&c0, self, index, way, tag);
+            }
         }
         (index, way, false, cycles)
     }
@@ -1082,6 +1247,8 @@ impl Cache {
             old(self).lru_tracked() ==> final(self).lru_tracked(),
             // with FIFO everywhere, every set stays in step with the abstract FIFO
             old(self).fifo_tracked() ==> final(self).fifo_tracked(),
+            // with MRU everywhere, every set stays in step with the abstract MRU
+            old(self).mru_tracked() ==> final(self).mru_tracked(),
     {
         let (set, way, _hit, cycles) = self.get_line(address);
         let (_, _, offset) = self.decompose_address(address);
@@ -1113,8 +1280,17 @@ impl Cache {
             sets.push(CacheSet::new(associativity, line_size, config.replacement_policy));
         }
         
+        #[cfg(not(kani))]
         let index_bits = if num_sets > 1 { (num_sets as f64).log2() as usize } else { 0 };
+        #[cfg(not(kani))]
         let offset_bits = (line_size as f64).log2() as usize;
+        // Under Kani, the same values computed exactly (sizes are powers of two). Kani's model of
+        // f64::log2 is approximate: log2(4.0) may come out just below 2 and truncate to 1, so the
+        // check would explore cache geometries the real code never has, and slowly.
+        #[cfg(kani)]
+        let index_bits = num_sets.trailing_zeros() as usize;
+        #[cfg(kani)]
+        let offset_bits = line_size.trailing_zeros() as usize;
         
         Cache {
             sets,
@@ -1218,7 +1394,7 @@ impl Cache {
     }
     
     /// Get detailed statistics per set
-    pub fn detailed_stats(&self) -> Vec<SetStats> {
+    pub fn detailed_stats(&self) -> std::vec::Vec<SetStats> {
         self.sets.iter().enumerate().map(|(i, set)| {
             SetStats {
                 set_index: i,
@@ -1448,5 +1624,237 @@ mod tests {
         };
         assert_eq!(scan(ReplacementPolicy::LRU), 50);
         assert_eq!(scan(ReplacementPolicy::MRU), 16);
+    }
+}
+
+/// Bounded model checking of transparency: for any short sequence of operations on a
+/// small cache, every read returns what a flat memory would. Run with `cargo kani`.
+#[cfg(kani)]
+mod kani_checks {
+    use super::*;
+    use crate::cache_config::ReplacementPolicy;
+
+    /// Addresses 0..N: 8 two-byte lines, twice what each cache below holds, so lines get evicted.
+    /// Operations per trace: enough to fill a set, evict a dirty line, and read it back
+    /// (the 4-way fully associative cache needs all 6).
+    const N: u64 = 16;
+    const OPS: usize = 6;
+    /// Reads, writes and flushes before the preload in `check_preload`: enough to leave lines
+    /// cached, clean or dirty, for the preload to patch.
+    const PRELOAD_SETUP: usize = 3;
+    /// Longest preload: with 2-byte lines, 4 bytes can cover 3 lines (e.g. bytes 1..=4).
+    const MAX_PRELOAD: usize = 4;
+    // Memory's stand-in map under Kani has one slot per address below its CAPACITY.
+    const _: () = { assert!(N as usize <= crate::memory::flat_map::CAPACITY); };
+
+    type Ideal = [u8; N as usize];
+
+    fn any_address() -> u64 {
+        let a: u64 = kani::any();
+        kani::assume(a < N);
+        a
+    }
+
+    /// The property: a read returns what the flat reference memory holds.
+    fn check_read(cache: &mut Cache, ideal: &Ideal, a: u64) {
+        assert_eq!(cache.read(a).0, ideal[a as usize]);
+        // Guards against a vacuous pass: if no execution gets here, Kani reports this cover
+        // UNSATISFIABLE instead of the assertion above silently "holding" on zero paths.
+        kani::cover!(true, "transparency: a read was checked");
+    }
+
+    /// One read, write or flush, chosen arbitrarily, at an arbitrary address.
+    fn read_write_flush(cache: &mut Cache, ideal: &mut Ideal) {
+        let a = any_address();
+        match kani::any::<u8>() % 3 {
+            0 => check_read(cache, ideal, a),
+            1 => {
+                let v: u8 = kani::any();
+                cache.write(a, v);
+                ideal[a as usize] = v;
+            }
+            _ => {
+                cache.flush(a);
+            }
+        }
+    }
+
+    /// A preload of an arbitrary block of 0 to MAX_PRELOAD bytes, possibly spanning several lines.
+    fn preload(cache: &mut Cache, ideal: &mut Ideal) {
+        let a = any_address();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_PRELOAD && a + len as u64 <= N);
+        let bytes: [u8; MAX_PRELOAD] = kani::any();
+        cache.preload(a, &bytes[..len]);
+        for i in 0..len {
+            ideal[a as usize + i] = bytes[i];
+        }
+    }
+
+    /// Any OPS reads, writes and flushes, in any order.
+    fn check_transparency(config: CacheConfig) {
+        let mut cache = Cache::from_config(config);
+        let mut ideal = [0u8; N as usize];
+        for _ in 0..OPS {
+            read_write_flush(&mut cache, &mut ideal);
+        }
+    }
+
+    /// Preload, checked on its own so neither formula has to hold every interleaving: any
+    /// PRELOAD_SETUP reads, writes and flushes, then a preload, then a read of any address.
+    fn check_preload(config: CacheConfig) {
+        let mut cache = Cache::from_config(config);
+        let mut ideal = [0u8; N as usize];
+        for _ in 0..PRELOAD_SETUP {
+            read_write_flush(&mut cache, &mut ideal);
+        }
+        preload(&mut cache, &mut ideal);
+        check_read(&mut cache, &ideal, any_address());
+    }
+
+    /// An 8-byte cache of 2-byte lines. Built directly rather than with `CacheConfig::direct_mapped`
+    /// etc.: their `format!` call for the name sends Kani through every `Debug`/`Display` impl in
+    /// the program (formatting calls through function pointers), which it cannot get past.
+    fn config(cache_type: CacheType, replacement_policy: ReplacementPolicy) -> CacheConfig {
+        CacheConfig { cache_type, total_size: 8, line_size: 2, replacement_policy, name: String::new() }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn transparency_direct_mapped() {
+        // 4 sets x 1 way
+        check_transparency(config(CacheType::DirectMapped, ReplacementPolicy::LRU));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn transparency_2way_lru() {
+        // 2 sets x 2 ways
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn transparency_2way_fifo() {
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn transparency_2way_random() {
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::Random));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn transparency_fully_associative() {
+        // 1 set x 4 ways
+        check_transparency(config(CacheType::FullyAssociative, ReplacementPolicy::LRU));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn preload_direct_mapped() {
+        check_preload(config(CacheType::DirectMapped, ReplacementPolicy::LRU));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn preload_2way_lru() {
+        check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn preload_2way_fifo() {
+        check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn preload_2way_random() {
+        check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::Random));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn preload_fully_associative() {
+        check_preload(config(CacheType::FullyAssociative, ReplacementPolicy::LRU));
+    }
+
+    // ---- LRU's competitive ratio (Sleator & Tarjan) ----
+    //
+    // Claim: LRU with 2h lines misses at most twice as often as the optimal offline policy with
+    // h lines. The offline side is not Belady's algorithm but an h-line cache whose victim on each
+    // miss is chosen freely by Kani, so the check covers every demand-paging policy, OPT included
+    // (and demand paging loses nothing: any policy can be made one without extra misses).
+
+    /// Requests in a paging trace.
+    const REQUESTS: usize = 8;
+    const LINE: u64 = 2;
+
+    /// Checks LRU with 2H lines (your `Cache`, fully associative) against any H-line policy.
+    fn check_lru_competitive<const H: usize>() {
+        let k = 2 * H;
+        let mut lru = Cache::from_config(CacheConfig {
+            cache_type: CacheType::FullyAssociative,
+            total_size: k * LINE as usize,
+            line_size: LINE as usize,
+            replacement_policy: ReplacementPolicy::LRU,
+            name: String::new(),
+        });
+        let mut alg: [Option<u64>; H] = [None; H];
+        let (mut lru_misses, mut alg_misses) = (0u32, 0u32);
+        for _ in 0..REQUESTS {
+            let page = any_address() / LINE;
+            if !lru.access(page * LINE).0 {
+                lru_misses += 1;
+            }
+            let mut cached = false;
+            let mut free = None;
+            for i in 0..H {
+                match alg[i] {
+                    Some(p) if p == page => cached = true,
+                    None if free.is_none() => free = Some(i),
+                    _ => {}
+                }
+            }
+            if !cached {
+                alg_misses += 1;
+                // Fill an empty line if there is one, else evict whichever line Kani picks.
+                let slot = free.unwrap_or_else(|| {
+                    let v: usize = kani::any();
+                    kani::assume(v < H);
+                    v
+                });
+                alg[slot] = Some(page);
+            }
+        }
+        // Nothing is flushed, so each cache evicts on every miss after its first `size` fills.
+        let lru_evictions = lru_misses.saturating_sub(k as u32);
+        let alg_evictions = alg_misses.saturating_sub(H as u32);
+        assert!(lru_misses <= 2 * alg_misses, "LRU misses at most twice the offline policy's");
+        assert!(lru_evictions <= 2 * alg_evictions, "LRU evicts at most twice as often as the offline policy");
+        // Non-vacuity: LRU really can lose to an offline cache half its size.
+        kani::cover!(lru_misses > alg_misses, "LRU misses more than the offline policy");
+        // The tight ratio is k/(k-h+1) plus an additive term; can the ratio alone be exceeded?
+        kani::cover!(
+            (k - H + 1) as u32 * lru_misses > k as u32 * alg_misses,
+            "LRU exceeds the k/(k-h+1) ratio without an additive term"
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn lru_competitive_h1() {
+        // LRU with 2 lines vs any policy with 1
+        check_lru_competitive::<1>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn lru_competitive_h2() {
+        // LRU with 4 lines vs any policy with 2
+        check_lru_competitive::<2>();
     }
 }

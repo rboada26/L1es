@@ -11,3 +11,6 @@ pub mod cache;
 pub mod cache_config;
 pub mod paging;
 pub mod attacks;
+// Kani-only fixed-size replacement for Vec, used by line/memory/set/cache.
+#[cfg(kani)]
+pub mod fixed_vec;

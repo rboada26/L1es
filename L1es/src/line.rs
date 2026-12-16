@@ -3,6 +3,14 @@ use vstd::prelude::*;
 
 use crate::cache::Cache;
 
+// Under Kani, a line's bytes live in a fixed-size array instead of on the heap; see fixed_vec.rs.
+#[cfg(kani)]
+type Vec<T> = crate::fixed_vec::FixedVec<T, { crate::fixed_vec::LINE_BYTES }>;
+#[cfg(kani)]
+macro_rules! vec {
+    ($elem:expr; $n:expr) => { Vec::from_elem($elem, $n) };
+}
+
 verus! {
 
 pub struct CacheLine {
