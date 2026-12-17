@@ -48,31 +48,37 @@ cargo verus verify
 
 [`L1es/docs/verus-report.md`](L1es/docs/verus-report.md) maps each property to its lemma.
 
-### 2. Kani (bounded model checking), slow
+### 2. Kani (bounded model checking), hours per harness
 
-**Install:** Kani 0.68.0.
+**Install:** Kani 0.68.0, Bitwuzla, and a one-file patch to the CBMC that Kani bundles. The
+patch is required: the unpatched CBMC is unsound with Bitwuzla (CBMC issue #9215). Step-by-step
+instructions are in [`kani/README.md`](L1es/kani/README.md#setup).
 
 ```bash
 cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
+# then install Bitwuzla and the patched CBMC, as described in kani/README.md
 ```
 
-**Run one harness at a time.** The harnesses are in `mod kani_checks` at the end of
-[`src/cache.rs`](L1es/src/cache.rs):
+**Run one harness at a time** with the script, which sets the loop bounds, the checks and the
+solver that were used for the results:
 
 ```bash
-cargo kani --harness lru_competitive_h1          # LRU with 2 lines vs any 1-line policy
-cargo kani --harness transparency_direct_mapped  # reads return the written values
+kani/run_harness.sh transparency_direct_mapped   # reads return the written values
 ```
 
-**Expected:** `VERIFICATION:- SUCCESSFUL` for each.
+**Expected:** after about 2.5 hours on an M2 laptop, the output includes
+`** 0 of 77 failed`, `** 1 of 1 cover properties satisfied` and `VERIFICATION:- SUCCESSFUL`.
 
-- The other harnesses are `lru_competitive_h2`; `transparency_{2way_lru,2way_fifo,2way_random,fully_associative}`;
-  and `preload_{direct_mapped,2way_lru,2way_fifo,2way_random,fully_associative}`.
-- **Runtime warning:** every harness takes a long time. The report's 2–7 hour figures used
-  Bitwuzla with a locally patched Kani. With Kani's default solver, even
-  `lru_competitive_h1` (65M variables) had not finished after 10 minutes on a 16 GiB
-  laptop. The report's Kani section explains why the formulas are so large.
+- The harnesses are in `mod kani_checks` at the end of [`src/cache.rs`](L1es/src/cache.rs):
+  `transparency_{direct_mapped,2way_lru,2way_fifo,2way_random,fully_associative}`,
+  `preload_{direct_mapped,2way_lru,2way_fifo,2way_random,fully_associative}`, and
+  `lru_competitive_{h1,h2}`.
+- All five transparency harnesses pass at 4 operations, taking from 36 minutes to 7 hours each.
+  `preload_direct_mapped` and `preload_2way_lru` pass as well. The other three preload harnesses
+  and the paging harnesses have no result yet. [`kani/README.md`](L1es/kani/README.md#results)
+  has the full table, what the checks cover, and why the Kani build uses fixed-size line
+  buffers and a flat map in place of `HashMap`.
 
 ### 3. AFL++ (fuzzing)
 

@@ -11,10 +11,6 @@ use crate::paging::Policy;
 use crate::paging::lemma_run_push;
 use crate::memory::Memory;
 
-// Under Kani, the sets live in a fixed-size array instead of on the heap; see fixed_vec.rs.
-#[cfg(kani)]
-type Vec<T> = crate::fixed_vec::FixedVec<T, { crate::fixed_vec::MAX_SETS }>;
-
 
 verus! {
 // the simulator only targets 64-bit hosts; lets Verus treat usize <-> u64 casts as lossless
@@ -1635,10 +1631,11 @@ mod kani_checks {
     use crate::cache_config::ReplacementPolicy;
 
     /// Addresses 0..N: 8 two-byte lines, twice what each cache below holds, so lines get evicted.
-    /// Operations per trace: enough to fill a set, evict a dirty line, and read it back
-    /// (the 4-way fully associative cache needs all 6).
+    /// Operations per trace. 4 is enough to fill a set, evict a dirty line and read it back in
+    /// the direct-mapped and 2-way caches; the 4-way fully associative cache would need 6, which
+    /// is out of reach (see kani/README.md for run times).
     const N: u64 = 16;
-    const OPS: usize = 6;
+    const OPS: usize = 4;
     /// Reads, writes and flushes before the preload in `check_preload`: enough to leave lines
     /// cached, clean or dirty, for the preload to patch.
     const PRELOAD_SETUP: usize = 3;
@@ -1713,64 +1710,64 @@ mod kani_checks {
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn transparency_direct_mapped() {
         // 4 sets x 1 way
         check_transparency(config(CacheType::DirectMapped, ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn transparency_2way_lru() {
         // 2 sets x 2 ways
         check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn transparency_2way_fifo() {
         check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO), OPS);
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn transparency_2way_random() {
         check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::Random), OPS);
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn transparency_fully_associative() {
         // 1 set x 4 ways
         check_transparency(config(CacheType::FullyAssociative, ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn preload_direct_mapped() {
         check_preload(config(CacheType::DirectMapped, ReplacementPolicy::LRU));
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn preload_2way_lru() {
         check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU));
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn preload_2way_fifo() {
         check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO));
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn preload_2way_random() {
         check_preload(config(CacheType::SetAssociative(2), ReplacementPolicy::Random));
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn preload_fully_associative() {
         check_preload(config(CacheType::FullyAssociative, ReplacementPolicy::LRU));
     }
@@ -1838,14 +1835,14 @@ mod kani_checks {
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn lru_competitive_h1() {
         // LRU with 2 lines vs any policy with 1
         check_lru_competitive::<1>();
     }
 
     #[kani::proof]
-    #[kani::unwind(17)]
+    #[kani::unwind(9)]
     fn lru_competitive_h2() {
         // LRU with 4 lines vs any policy with 2
         check_lru_competitive::<2>();

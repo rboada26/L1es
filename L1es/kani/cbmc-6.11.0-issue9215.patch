@@ -1,0 +1,161 @@
+diff --git a/src/solvers/smt2/smt2_conv.cpp b/src/solvers/smt2/smt2_conv.cpp
+index 4a232f41..a6078080 100644
+--- a/src/solvers/smt2/smt2_conv.cpp
++++ b/src/solvers/smt2/smt2_conv.cpp
+@@ -48,6 +48,23 @@ Author: Daniel Kroening, kroening@kroening.com
+ 
+ #include <cstdint>
+ #include <map>
++#include <sstream>
++
++/// Emit a {result, overflow} pair for an overflow_result expression. With datatypes this
++/// is the constructor; flattened, member 0 (the result) occupies the low bits and the
++/// Boolean flag the top bit, so the flag must come first in `concat`.
++static void emit_overflow_result(
++  std::ostream &out,
++  bool use_datatypes,
++  const std::string &smt_typename,
++  const std::string &result,
++  const std::string &overflow)
++{
++  if(use_datatypes)
++    out << "(mk-" << smt_typename << " " << result << " " << overflow << ")";
++  else
++    out << "(concat (ite " << overflow << " #b1 #b0) " << result << ")";
++}
+ 
+ // Mark different kinds of error conditions
+ 
+@@ -2312,32 +2329,22 @@ void smt2_convt::convert_expr(const exprt &expr)
+       out << " ((_ sign_extend 1) ";
+       convert_expr(op1);
+       out << ")))) "; // sign_extend, bvadd/sub
++      std::ostringstream overflow;
++      overflow << "(not (= "
++                  "((_ extract " << width << " " << width << ") ?sum) "
++                  "((_ extract " << (width-1) << " " << (width-1) << ") ?sum)"
++               << "))"; // =, not
+       if(keep_result)
+       {
+-        if(use_datatypes)
+-        {
+-          const std::string &smt_typename = datatype_map.at(expr.type());
+-
+-          // use the constructor for the Z3 datatype
+-          out << "(mk-" << smt_typename;
+-        }
+-        else
+-          out << "(concat";
+-
+-        out << " ((_ extract " << width - 1 << " 0) ?sum) ";
+-        if(!use_datatypes)
+-          out << "(ite ";
+-      }
+-      out << "(not (= "
+-                   "((_ extract " << width << " " << width << ") ?sum) "
+-                   "((_ extract " << (width-1) << " " << (width-1) << ") ?sum)";
+-      out << "))"; // =, not
+-      if(keep_result)
+-      {
+-        if(!use_datatypes)
+-          out << " #b1 #b0)";
+-        out << ")"; // concat
++        std::ostringstream result;
++        result << "((_ extract " << width - 1 << " 0) ?sum)";
++        emit_overflow_result(
++          out, use_datatypes,
++          use_datatypes ? datatype_map.at(expr.type()) : std::string(),
++          result.str(), overflow.str());
+       }
++      else
++        out << overflow.str();
+       out << ")"; // let
+     }
+     else if(op_type.id()==ID_unsignedbv ||
+@@ -2405,32 +2412,22 @@ void smt2_convt::convert_expr(const exprt &expr)
+       out << ") ((_ sign_extend " << width << ") ";
+       convert_expr(op1);
+       out << ")) )) ";
++      std::ostringstream overflow;
++      overflow << "(or (bvsge prod (_ bv" << power(2, width-1) << " "
++               << width*2 << "))";
++      overflow << " (bvslt prod (bvneg (_ bv" << power(2, width - 1) << " "
++               << width * 2 << "))))";
+       if(keep_result)
+       {
+-        if(use_datatypes)
+-        {
+-          const std::string &smt_typename = datatype_map.at(expr.type());
+-
+-          // use the constructor for the Z3 datatype
+-          out << "(mk-" << smt_typename;
+-        }
+-        else
+-          out << "(concat";
+-
+-        out << " ((_ extract " << width - 1 << " 0) prod) ";
+-        if(!use_datatypes)
+-          out << "(ite ";
+-      }
+-      out << "(or (bvsge prod (_ bv" << power(2, width-1) << " "
+-          << width*2 << "))";
+-      out << " (bvslt prod (bvneg (_ bv" << power(2, width - 1) << " "
+-          << width * 2 << "))))";
+-      if(keep_result)
+-      {
+-        if(!use_datatypes)
+-          out << " #b1 #b0)";
+-        out << ")"; // concat
++        std::ostringstream result;
++        result << "((_ extract " << width - 1 << " 0) prod)";
++        emit_overflow_result(
++          out, use_datatypes,
++          use_datatypes ? datatype_map.at(expr.type()) : std::string(),
++          result.str(), overflow.str());
+       }
++      else
++        out << overflow.str();
+       out << ")";
+     }
+     else if(op_type.id()==ID_unsignedbv)
+@@ -2440,29 +2437,20 @@ void smt2_convt::convert_expr(const exprt &expr)
+       out << ") ((_ zero_extend " << width << ") ";
+       convert_expr(op1);
+       out << ")))) ";
++      std::ostringstream overflow;
++      overflow << "(bvuge prod (_ bv" << power(2, width) << " " << width * 2
++               << "))";
+       if(keep_result)
+       {
+-        if(use_datatypes)
+-        {
+-          const std::string &smt_typename = datatype_map.at(expr.type());
+-
+-          // use the constructor for the Z3 datatype
+-          out << "(mk-" << smt_typename;
+-        }
+-        else
+-          out << "(concat";
+-
+-        out << " ((_ extract " << width - 1 << " 0) prod) ";
+-        if(!use_datatypes)
+-          out << "(ite ";
+-      }
+-      out << "(bvuge prod (_ bv" << power(2, width) << " " << width * 2 << "))";
+-      if(keep_result)
+-      {
+-        if(!use_datatypes)
+-          out << " #b1 #b0)";
+-        out << ")"; // concat
++        std::ostringstream result;
++        result << "((_ extract " << width - 1 << " 0) prod)";
++        emit_overflow_result(
++          out, use_datatypes,
++          use_datatypes ? datatype_map.at(expr.type()) : std::string(),
++          result.str(), overflow.str());
+       }
++      else
++        out << overflow.str();
+       out << ")";
+     }
+     else
