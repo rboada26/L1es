@@ -1655,30 +1655,6 @@ mod kani_checks {
         a
     }
 
-    /// The property: a read returns what the flat reference memory holds.
-    fn check_read(cache: &mut Cache, ideal: &Ideal, a: u64) {
-        assert_eq!(cache.read(a).0, ideal[a as usize]);
-        // Guards against a vacuous pass: if no execution gets here, Kani reports this cover
-        // UNSATISFIABLE instead of the assertion above silently "holding" on zero paths.
-        kani::cover!(true, "transparency: a read was checked");
-    }
-
-    /// One read, write or flush, chosen arbitrarily, at an arbitrary address.
-    fn read_write_flush(cache: &mut Cache, ideal: &mut Ideal) {
-        let a = any_address();
-        match kani::any::<u8>() % 3 {
-            0 => check_read(cache, ideal, a),
-            1 => {
-                let v: u8 = kani::any();
-                cache.write(a, v);
-                ideal[a as usize] = v;
-            }
-            _ => {
-                cache.flush(a);
-            }
-        }
-    }
-
     /// A preload of an arbitrary block of 0 to MAX_PRELOAD bytes, possibly spanning several lines.
     fn preload(cache: &mut Cache, ideal: &mut Ideal) {
         let a = any_address();
@@ -1691,25 +1667,42 @@ mod kani_checks {
         }
     }
 
-    /// Any OPS reads, writes and flushes, in any order.
-    fn check_transparency(config: CacheConfig) {
+    /// Any `ops` reads, writes and flushes, in any order, each at an arbitrary address, on a fresh
+    /// cache. Every read must return what the flat reference memory holds. Returns the cache and
+    /// the reference memory, so `check_preload` can continue from them.
+    fn check_transparency(config: CacheConfig, ops: usize) -> (Cache, Ideal) {
         let mut cache = Cache::from_config(config);
         let mut ideal = [0u8; N as usize];
-        for _ in 0..OPS {
-            read_write_flush(&mut cache, &mut ideal);
+        for _ in 0..ops {
+            let a = any_address();
+            match kani::any::<u8>() % 3 {
+                0 => {
+                    assert_eq!(cache.read(a).0, ideal[a as usize]);
+                    // Guards against a vacuous pass: if no execution gets here, Kani reports this
+                    // cover UNSATISFIABLE instead of the assertion silently "holding" on zero paths.
+                    kani::cover!(true, "transparency: a read was checked");
+                }
+                1 => {
+                    let v: u8 = kani::any();
+                    cache.write(a, v);
+                    ideal[a as usize] = v;
+                }
+                _ => {
+                    cache.flush(a);
+                }
+            }
         }
+        (cache, ideal)
     }
 
     /// Preload, checked on its own so neither formula has to hold every interleaving: any
     /// PRELOAD_SETUP reads, writes and flushes, then a preload, then a read of any address.
     fn check_preload(config: CacheConfig) {
-        let mut cache = Cache::from_config(config);
-        let mut ideal = [0u8; N as usize];
-        for _ in 0..PRELOAD_SETUP {
-            read_write_flush(&mut cache, &mut ideal);
-        }
+        let (mut cache, mut ideal) = check_transparency(config, PRELOAD_SETUP);
         preload(&mut cache, &mut ideal);
-        check_read(&mut cache, &ideal, any_address());
+        let a = any_address();
+        assert_eq!(cache.read(a).0, ideal[a as usize]);
+        kani::cover!(true, "preload: the read after it was checked");
     }
 
     /// An 8-byte cache of 2-byte lines. Built directly rather than with `CacheConfig::direct_mapped`
@@ -1723,33 +1716,33 @@ mod kani_checks {
     #[kani::unwind(17)]
     fn transparency_direct_mapped() {
         // 4 sets x 1 way
-        check_transparency(config(CacheType::DirectMapped, ReplacementPolicy::LRU));
+        check_transparency(config(CacheType::DirectMapped, ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
     #[kani::unwind(17)]
     fn transparency_2way_lru() {
         // 2 sets x 2 ways
-        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU));
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
     #[kani::unwind(17)]
     fn transparency_2way_fifo() {
-        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO));
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::FIFO), OPS);
     }
 
     #[kani::proof]
     #[kani::unwind(17)]
     fn transparency_2way_random() {
-        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::Random));
+        check_transparency(config(CacheType::SetAssociative(2), ReplacementPolicy::Random), OPS);
     }
 
     #[kani::proof]
     #[kani::unwind(17)]
     fn transparency_fully_associative() {
         // 1 set x 4 ways
-        check_transparency(config(CacheType::FullyAssociative, ReplacementPolicy::LRU));
+        check_transparency(config(CacheType::FullyAssociative, ReplacementPolicy::LRU), OPS);
     }
 
     #[kani::proof]
