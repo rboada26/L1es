@@ -67,7 +67,7 @@ solver that were used for the results:
 kani/run_harness.sh transparency_direct_mapped   # reads return the written values
 ```
 
-**Expected:** after about 2.5 hours on an M2 laptop, the output includes
+**Expected:** after about 2.5 hours (on average) on an M2 laptop, the output includes
 `** 0 of 74 failed`, `** 1 of 1 cover properties satisfied` and `VERIFICATION:- SUCCESSFUL`.
 
 - The harnesses are in `mod kani_checks` at the end of [`src/cache.rs`](L1es/src/cache.rs):
@@ -77,8 +77,7 @@ kani/run_harness.sh transparency_direct_mapped   # reads return the written valu
 - All five transparency harnesses pass at 4 operations, taking from 36 minutes to 7 hours each.
   `preload_direct_mapped` and `preload_2way_lru` pass as well. The other three preload harnesses
   and the paging harnesses have no result yet. [`kani/README.md`](L1es/kani/README.md#results)
-  has the full table, what the checks cover, and why the Kani build uses fixed-size line
-  buffers and a flat map in place of `HashMap`.
+  has the full table.
 
 ### 3. AFL++ (fuzzing)
 

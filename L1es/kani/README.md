@@ -63,7 +63,7 @@ Limits of these results:
 
 2. **Bitwuzla** on your `PATH`, for example `brew install bitwuzla` (0.11.0 was used).
 
-3. **Patch Kani's CBMC.** Without this patch, Bitwuzla results are wrong, not just slow.
+3. **Patch Kani's CBMC.** Without this patch, Bitwuzla results are wrong.
    CBMC 6.11.0, bundled with Kani 0.68.0, writes the `(result, overflow)` pair of Rust's
    `overflowing_*` operations in one order and reads it back in the other in the SMT2 output it
    sends to Bitwuzla. This is [diffblue/cbmc#9215](https://github.com/diffblue/cbmc/issues/9215).
@@ -131,13 +131,5 @@ was feasible:
 - **A line's bytes are a fixed-size array** (`src/fixed_vec.rs`), not a heap `Vec`. Kani models
   each heap allocation on each path as a separate unknown byte array. The cache allocates on
   every miss and write-back, so that blew up.
-- **Sets and ways stay heap `Vec`s.** Making them fixed-size too puts the whole cache in one
-  object. With Bitwuzla, CBMC's SMT2 conversion then never finished, even for 1 operation. With
-  CaDiCaL it worked, but used about twice the memory (2 operations: 397 s, 8.6 GB).
-- **Splitting the address into 16 concrete cases** (a `match` with one arm per address) made
-  things worse with this layout: 7× more variables and 3.4× slower at 1 operation. That split
-  only pays off when everything is fixed-size, because then a single symbolic index makes CBMC
-  encode a selection over the whole cache.
-
 These replacements apply only under `cfg(kani)`. Normal builds, tests and Verus see the
 original code.
