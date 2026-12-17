@@ -43,12 +43,14 @@ Limits of these results:
   `unreachable!` checks, and index bounds. Kani's checks inside the standard library and its
   memory-safety checks are switched off (`--no-memory-safety-checks` and related flags). Safe
   Rust already guarantees memory safety, and those checks would dominate the problem.
-- **These runs used the code from before two later changes.** The first is the merge of
-  `check_transparency` and `read_write_flush` (commit "Merge check_transparency and
-  read_write_flush"). It keeps the same operations and properties, and adds a cover to the read
-  after a preload. The second is the MRU replacement policy, which the harnesses don't use but
-  which adds 5 checks: 77 instead of 72 for `transparency_direct_mapped`. On the current code,
-  the 1-operation version of that harness passes in 73 s.
+- **These runs used the code from before two later changes.**
+  - The merge of `check_transparency` and `read_write_flush` (commit "Merge check_transparency
+    and read_write_flush") keeps the same operations and properties. It adds a cover to the
+    read after a preload.
+  - The MRU replacement policy isn't used by these harnesses, but its victim search adds 2
+    checks: an `unreachable!` and a loop bound. `transparency_direct_mapped` has 74 checks now,
+    72 in the measured runs.
+  - On the current code, the 1-operation version of that harness passes in 70 s.
 
 ## Setup
 
@@ -97,12 +99,12 @@ The script prints a summary when it finishes. Logs are in `target/kani-runs/HARN
 `summary.txt` and `cbmc.log`. A pass looks like this:
 
 ```
- ** 0 of 77 failed
+ ** 0 of 74 failed
  ** 1 of 1 cover properties satisfied
 VERIFICATION:- SUCCESSFUL
 ```
 
-The number of checks depends on the harness (77 for `transparency_direct_mapped`).
+The number of checks depends on the harness (74 for `transparency_direct_mapped`).
 
 Expect hours per harness; see the table above. Run harnesses one at a time.
 

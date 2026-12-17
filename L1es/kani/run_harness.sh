@@ -61,8 +61,9 @@ PROPS=$(python3 -I -c '
 import json,sys
 props=[p for m in json.load(open(sys.argv[1])) for p in m.get("properties",[])]
 def crate(p):   # panic/overflow/unreachable checks in the crate, and bounds checks for v[i]
-    f=p.get("sourceLocation",{}).get("file","")
-    own=f.startswith("src/") and f!="src/main.rs" and p.get("class") in ("assertion","arithmetic_overflow","unreachable")
+    loc=p.get("sourceLocation",{}); f=loc.get("file","")
+    # Kani tags inlined standard-library code with line 0 of the crate root (src/lib.rs): skip it.
+    own=f.startswith("src/") and str(loc.get("line","0"))!="0" and p.get("class") in ("assertion","arithmetic_overflow","unreachable")
     vec_index="SliceIndex<" in p["name"] and p.get("class")=="assertion"
     return own or vec_index
 def paging(p):  # the competitive-ratio asserts

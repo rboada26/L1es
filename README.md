@@ -68,7 +68,7 @@ kani/run_harness.sh transparency_direct_mapped   # reads return the written valu
 ```
 
 **Expected:** after about 2.5 hours on an M2 laptop, the output includes
-`** 0 of 77 failed`, `** 1 of 1 cover properties satisfied` and `VERIFICATION:- SUCCESSFUL`.
+`** 0 of 74 failed`, `** 1 of 1 cover properties satisfied` and `VERIFICATION:- SUCCESSFUL`.
 
 - The harnesses are in `mod kani_checks` at the end of [`src/cache.rs`](L1es/src/cache.rs):
   `transparency_{direct_mapped,2way_lru,2way_fifo,2way_random,fully_associative}`,
