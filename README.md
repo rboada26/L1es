@@ -12,7 +12,7 @@ command below starts from there:
 ```bash
 git clone https://github.com/rboada26/L1es
 cd L1es/L1es
-cargo test              # sanity check: expect "31 passed"
+cargo test              # sanity check: expect "31 passed" (the later, empty test runs show 0)
 ```
 
 ### 1. Verus (theorem proving), about 1 minute
@@ -32,12 +32,17 @@ cargo test              # sanity check: expect "31 passed"
 cargo verus verify
 ```
 
-**Expected:** `verification results:: 168 verified, 0 errors`, in about 40 s.
+**Expected:** two result lines, in about 40 s:
 
-- If it finishes immediately without printing that line, Cargo reused a cached result. Run
-  `touch src/main.rs` and try again.
+```
+verification results:: 168 verified, 0 errors   # the library (src/lib.rs), where the proofs are
+verification results:: 0 verified, 0 errors     # the command-line binary, which has no proofs of its own
+```
+
+- If it finishes immediately without printing those lines, Cargo reused a cached result. Run
+  `touch src/lib.rs` and try again.
 - `grep -n "admit()" src/*.rs` prints nothing, so no lemma is assumed.
-  `grep -n "assume_specification" src/*.rs` lists the two trusted standard-library specs.
+  `grep -n "pub assume_specification" src/*.rs` lists the two trusted standard-library specs.
 
 **Where the theorems are:**
 - [`src/paging.rs`](L1es/src/paging.rs): the paging model, with LRU 2-competitiveness,
@@ -46,7 +51,14 @@ cargo verus verify
   connect the simulator to the paging model.
 - [`src/set.rs`](L1es/src/set.rs): LRU, FIFO and MRU victim selection.
 
-[`L1es/docs/verus-report.md`](L1es/docs/verus-report.md) maps each property to its lemma.
+The main theorems, by name:
+
+| Property | Theorem |
+|---|---|
+| Transparency | `Cache::read`'s contract, in `src/cache.rs` |
+| LRU is 2-competitive with twice the cache | `lru_2_competitive` (paging model); `Cache::lemma_set_misses_2_competitive` (simulator) |
+| FIFO's worst case equals LRU's | `fifo_2_competitive`, `fifo_lru_same_bound`, `lru_fifo_ratio_tight` |
+| MRU is optimal on looping file reads | `mru_is_opt_on_file_scan` (paging model); `Cache::lemma_set_mru_is_opt_on_loop` (simulator) |
 
 ### 2. Kani (bounded model checking), hours per harness
 
@@ -81,7 +93,8 @@ kani/run_harness.sh transparency_direct_mapped   # reads return the written valu
 
 ### 3. AFL++ (fuzzing)
 
-The harnesses are in `L1es/fuzz/`:
+The harnesses are in `L1es/fuzz/`, on `main` (the `fuzzing` branch has been merged). From
+`L1es/L1es`:
 
 ```bash
 cd fuzz
@@ -129,7 +142,7 @@ A comprehensive cache simulator and timing-based side-channel attack demonstrati
 ### Cache Simulation
 - 🔧 **Multiple Cache Architectures**: Direct-mapped, set-associative, fully associative
 - ⚙️ **Configurable Parameters**: Cache size, line size, associativity, replacement policies
-- 📈 **Replacement Policies**: LRU, FIFO, Random
+- 📈 **Replacement Policies**: LRU, FIFO, MRU, Random
 - 📊 **Real-time Statistics**: Hit rates, access times, cache pressure analysis
 
 ### Side-Channel Attack Simulations
@@ -153,7 +166,7 @@ A comprehensive cache simulator and timing-based side-channel attack demonstrati
 ```bash
 # Clone the repository
 git clone https://github.com/rboada26/L1es
-cd L1es
+cd L1es/L1es
 
 # Build and install
 cargo build --release
@@ -314,7 +327,7 @@ simulation_id,address,access_time,cache_hit,timestamp
 ```bash
 # Clone and build
 git clone https://github.com/rboada26/L1es
-cd L1es
+cd L1es/L1es
 cargo build --release
 
 # Run tests
