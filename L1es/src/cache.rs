@@ -10,6 +10,8 @@ use crate::paging::Policy;
 #[cfg(verus_keep_ghost)]
 use crate::paging::lemma_run_push;
 use crate::memory::Memory;
+#[cfg(verus_keep_ghost)]
+use crate::memory::is_pow2;
 
 
 verus! {
@@ -33,7 +35,7 @@ pub struct Cache {
 }
 
 #[cfg(verus_keep_ghost)]
-use vstd::arithmetic::power2::{pow2, lemma_pow2_pos, lemma_pow2_strictly_increases, lemma_pow2_adds, lemma2_to64};
+use vstd::arithmetic::power2::{pow2, lemma_pow2_pos, lemma_pow2_strictly_increases, lemma_pow2_adds, lemma_pow2_unfold, lemma2_to64};
 #[cfg(verus_keep_ghost)]
 use vstd::bits::{low_bits_mask, lemma_u64_low_bits_mask_is_mod, lemma_u64_shl_is_mul};
 #[cfg(verus_keep_ghost)]
@@ -1260,12 +1262,204 @@ impl Cache {
         (self.sets[set].lines[way].data[offset], cycles)
     }
 
+    // ---------------------------------------------------------------------------------
+    // Construction
+    // ---------------------------------------------------------------------------------
+
+    /// The exponent of a power of two: `pow2(k) == n`.
+    fn exact_log2(n: usize) -> (k: usize)
+        requires is_pow2(n),
+        ensures k < 64, pow2(k as nat) == n,
+    {
+        let mut k: usize = 0;
+        let mut p: usize = 1;
+        proof {
+            lemma2_to64();
+            let j = choose|j: nat| #[trigger] pow2(j) == n as int;
+            lemma_pow2_pos(j);
+        }
+        while p < n
+            invariant
+                is_pow2(n),
+                p == pow2(k as nat),
+                1 <= p <= n,
+                k < 64,
+            decreases n - p,
+        {
+            proof {
+                let j = choose|j: nat| #[trigger] pow2(j) == n as int;
+                // 2^k < n == 2^j, so k < j, so 2^(k+1) <= 2^j == n
+                if j <= k as nat {
+                    if j < k as nat { lemma_pow2_strictly_increases(j, k as nat); }
+                }
+                if ((k + 1) as nat) < j { lemma_pow2_strictly_increases((k + 1) as nat, j); }
+                lemma_pow2_unfold((k + 1) as nat);
+                // 2^(k+1) <= n < 2^64, so k + 1 < 64
+                lemma2_to64();
+                if k + 1 > 64 { lemma_pow2_strictly_increases(64, (k + 1) as nat); }
+            }
+            p = p * 2;
+            k = k + 1;
+        }
+        k
+    }
+
+    /// An empty cache of `num_sets` sets, each with `associativity` lines of `line_size` bytes.
+    /// `None` unless both sizes are powers of two, there is at least one way, and
+    /// `num_sets * line_size` fits in a `usize` (so the tag field is not empty).
+    pub fn try_empty(config: CacheConfig, num_sets: usize, associativity: usize, line_size: usize)
+        -> (res: Option<Cache>)
+        ensures
+            res is Some <==> {
+                &&& is_pow2(num_sets)
+                &&& is_pow2(line_size)
+                &&& associativity > 0
+                &&& num_sets * line_size <= usize::MAX
+            },
+            res matches Some(c) ==> {
+                &&& c.valid()
+                &&& c.num_sets == num_sets
+                &&& c.associativity == associativity
+                &&& c.line_size == line_size
+                &&& c.timestamp == 0
+                &&& c.sets.len() == num_sets
+                &&& forall|i: int| 0 <= i < c.sets.len() ==> #[trigger] c.sets[i].lines.len() == associativity
+                // nothing is cached yet
+                &&& forall|i: int, w: int| !#[trigger] c.occupied(i, w)
+                // every set starts in step with the abstract policy it uses
+                &&& config.replacement_policy == ReplacementPolicy::LRU ==> c.lru_tracked()
+                &&& config.replacement_policy == ReplacementPolicy::FIFO ==> c.fifo_tracked()
+                &&& config.replacement_policy == ReplacementPolicy::MRU ==> c.mru_tracked()
+            },
+    {
+        if !num_sets.is_power_of_two() || !line_size.is_power_of_two() || associativity == 0 {
+            return None;
+        }
+        if num_sets.checked_mul(line_size).is_none() {
+            return None;
+        }
+        let index_bits = Self::exact_log2(num_sets);
+        let offset_bits = Self::exact_log2(line_size);
+        proof {
+            // 2^(o+i) == line_size * num_sets <= usize::MAX < 2^64, so o + i < 64
+            let e = (offset_bits + index_bits) as nat;
+            lemma_pow2_adds(offset_bits as nat, index_bits as nat);
+            assert(pow2(e) == line_size * num_sets);
+            assert(line_size * num_sets == num_sets * line_size) by (nonlinear_arith);
+            assert(num_sets * line_size <= usize::MAX);
+            lemma2_to64();
+            if e >= 64 {
+                if e > 64 { lemma_pow2_strictly_increases(64, e); }
+                assert(pow2(e) >= pow2(64));
+                assert(false);
+            }
+            assert(offset_bits + index_bits < 64);
+        }
+
+        let policy = config.replacement_policy;
+        let mut sets: Vec<CacheSet> = Vec::with_capacity(num_sets);
+        for k in 0..num_sets
+            invariant
+                sets.len() == k,
+                associativity > 0,
+                forall|i: int| #![trigger sets@[i]] 0 <= i < k ==> {
+                    &&& sets@[i].valid()
+                    &&& sets@[i].line_size@ == line_size
+                    &&& sets@[i].lines.len() == associativity
+                    &&& sets@[i].replacement_policy == policy
+                    &&& sets@[i].tracks_lru(0)
+                    &&& sets@[i].tracks_fifo()
+                    &&& sets@[i].tracks_mru(0)
+                    &&& forall|w: int| 0 <= w < sets@[i].lines.len() ==> !(#[trigger] sets@[i].lines@[w]).valid
+                },
+        {
+            let s = CacheSet::new(associativity, line_size, policy);
+            proof {
+                assert forall|w: int| 0 <= w < s.lines.len() implies !(#[trigger] s.lines@[w]).valid by {
+                    assert(s.lines@[w].new_cache_line(line_size));
+                }
+            }
+            sets.push(s);
+        }
+
+        let c = Cache {
+            sets,
+            config,
+            num_sets,
+            associativity,
+            line_size,
+            index_bits,
+            offset_bits,
+            timestamp: 0,
+            memory: Memory::new(line_size),
+            writebacks: 0,
+        };
+        proof {
+            assert forall|i: int, w: int| !#[trigger] c.occupied(i, w) by {
+                if 0 <= i < c.sets.len() && 0 <= w < c.sets[i].lines.len() {
+                    assert(!c.sets[i].lines@[w].valid);
+                }
+            }
+            assert forall|i: int| 0 <= i < c.sets.len()
+                implies #[trigger] c.sets[i].valid() && c.sets[i].line_size@ == c.line_size
+            by { assert(c.sets@[i] == c.sets[i]); }
+            assert forall |index: usize, tag: u64, way: int|
+                0 <= index < c.sets.len()
+                && 0 <= way < c.sets[index as int].lines.len()
+                && c.sets[index as int].lines[way].is_hit(tag)
+                implies !c.sets[index as int].lines[way].dirty
+                    && c.memory@[c.line_address(tag, index)] == c.sets[index as int].lines[way].data@
+            by { assert(!c.occupied(index as int, way)); }
+            assert forall|i: int| 0 <= i < c.sets.len() implies #[trigger] c.sets[i].lines.len() == associativity
+            by { assert(c.sets@[i] == c.sets[i]); }
+            if policy == ReplacementPolicy::LRU {
+                reveal(Cache::lru_tracked);
+                assert forall|i: int| #![trigger c.sets[i]] 0 <= i < c.sets.len()
+                    implies c.sets[i].replacement_policy == ReplacementPolicy::LRU && c.sets[i].tracks_lru(c.timestamp)
+                by { assert(c.sets@[i] == c.sets[i]); }
+                assert(c.lru_tracked());
+            }
+            if policy == ReplacementPolicy::FIFO {
+                reveal(Cache::fifo_tracked);
+                assert forall|i: int| #![trigger c.sets[i]] 0 <= i < c.sets.len()
+                    implies c.sets[i].replacement_policy == ReplacementPolicy::FIFO && c.sets[i].tracks_fifo()
+                by { assert(c.sets@[i] == c.sets[i]); }
+                assert(c.fifo_tracked());
+            }
+            if policy == ReplacementPolicy::MRU {
+                reveal(Cache::mru_tracked);
+                assert forall|i: int| #![trigger c.sets[i]] 0 <= i < c.sets.len()
+                    implies c.sets[i].replacement_policy == ReplacementPolicy::MRU && c.sets[i].tracks_mru(c.timestamp)
+                by { assert(c.sets@[i] == c.sets[i]); }
+                assert(c.mru_tracked());
+            }
+        }
+        Some(c)
+    }
+
 }
 
 }
 
 impl Cache {
-    /// Create a new cache from configuration
+    /// Create a new cache from configuration.
+    ///
+    /// Panics unless the number of sets and the line size are powers of two and there is
+    /// at least one way. Outside Kani this goes through the verified `try_empty`, whose
+    /// result satisfies `valid()` (the precondition of every verified operation).
+    #[cfg(not(kani))]
+    pub fn from_config(config: CacheConfig) -> Self {
+        let num_sets = config.num_sets();
+        let associativity = config.associativity();
+        let line_size = config.line_size;
+        Cache::try_empty(config, num_sets, associativity, line_size).expect(
+            "cache geometry: sets and line size must be powers of two, with at least one way",
+        )
+    }
+
+    /// Kani's version of `from_config`: same result for power-of-two sizes, but written
+    /// without `try_empty`'s loops so the per-loop unwinding bounds in `kani/` still apply.
+    #[cfg(kani)]
     pub fn from_config(config: CacheConfig) -> Self {
         let num_sets = config.num_sets();
         let associativity = config.associativity();
@@ -1276,16 +1470,9 @@ impl Cache {
             sets.push(CacheSet::new(associativity, line_size, config.replacement_policy));
         }
         
-        #[cfg(not(kani))]
-        let index_bits = if num_sets > 1 { (num_sets as f64).log2() as usize } else { 0 };
-        #[cfg(not(kani))]
-        let offset_bits = (line_size as f64).log2() as usize;
-        // Under Kani, the same values computed exactly (sizes are powers of two). Kani's model of
-        // f64::log2 is approximate: log2(4.0) may come out just below 2 and truncate to 1, so the
-        // check would explore cache geometries the real code never has, and slowly.
-        #[cfg(kani)]
+        // Sizes are powers of two, so trailing_zeros is the exact log2 (Kani's model of
+        // f64::log2 is approximate and would explore geometries the real code never has).
         let index_bits = num_sets.trailing_zeros() as usize;
-        #[cfg(kani)]
         let offset_bits = line_size.trailing_zeros() as usize;
         
         Cache {

@@ -103,7 +103,7 @@ verus! {
         
         pub fn with_latency(line_size: usize, latency: u64) -> (result: Self)
             requires is_pow2(line_size), 
-            ensures result.valid() 
+            ensures result.valid(), result.line_size == line_size,
         {
             assert!(line_size.is_power_of_two(), "line size must be a power of two");
             Memory {
@@ -117,7 +117,7 @@ verus! {
 
         pub fn new(line_size: usize) -> (result: Self)
             requires is_pow2(line_size),
-            ensures result.valid()
+            ensures result.valid(), result.line_size == line_size,
         {
             Self::with_latency(line_size, DEFAULT_MEMORY_LATENCY)
         }

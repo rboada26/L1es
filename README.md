@@ -35,7 +35,7 @@ cargo verus verify
 **Expected:** two result lines, in about 40 s:
 
 ```
-verification results:: 168 verified, 0 errors   # the library (src/lib.rs), where the proofs are
+verification results:: 173 verified, 0 errors   # the library (src/lib.rs), where the proofs are
 verification results:: 0 verified, 0 errors     # the command-line binary, which has no proofs of its own
 ```
 
